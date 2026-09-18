@@ -227,6 +227,29 @@ describe("QueueService — shared ioredis", () => {
     expect(sharedRedis.quit).toHaveBeenCalledTimes(1);
   });
 
+  it("close() closes no queue until every worker has finished its job", async () => {
+    const svc = new QueueService({ url: "redis://localhost:6379" });
+    await svc.building;
+    svc.get("queue-a");
+    svc.get("queue-b");
+    svc.createWorker("queue-a", async () => {});
+    let finishJob!: () => void;
+    mocks.workerInstances[0]!.close = vi.fn(
+      () => new Promise<void>((resolve) => (finishJob = resolve)),
+    );
+
+    const closing = svc.close();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(mocks.workerInstances[0]!.close).toHaveBeenCalledTimes(1);
+    expect(mocks.queueInstances[0]!.close).not.toHaveBeenCalled();
+    expect(mocks.queueInstances[1]!.close).not.toHaveBeenCalled();
+
+    finishJob();
+    await closing;
+    expect(mocks.queueInstances[0]!.close).toHaveBeenCalledTimes(1);
+    expect(mocks.queueInstances[1]!.close).toHaveBeenCalledTimes(1);
+  });
+
   it("close() is a safe no-op when no URL was provided", async () => {
     const svc = new QueueService({});
     await svc.building;
