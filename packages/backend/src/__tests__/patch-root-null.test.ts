@@ -191,6 +191,51 @@ describe("BackendAdapter._patchPostgres — root clears write SQL NULL", () => {
   });
 });
 
+describe("BackendAdapter._patchPostgres — test ops are checks, not writes", () => {
+  let adapter: BackendAdapter;
+  let stub: ReturnType<typeof createKnexStub>;
+
+  beforeEach(() => {
+    clearHooks();
+    stub = createKnexStub();
+    adapter = new BackendAdapter({ read: stub.knex, write: stub.knex });
+    adapter.engine = "postgres";
+  });
+
+  afterEach(() => {
+    clearHooks();
+  });
+
+  it("a test op after a scalar write keeps the write", async () => {
+    stub.setRow({
+      id: "p1",
+      createdAt: new Date(0),
+      updatedAt: new Date(0),
+      title: "a",
+    });
+    await adapter.patch(makeModel(), [
+      { op: "replace", path: "/title", value: "b" } as any,
+      { op: "test", path: "/title", value: "b" } as any,
+    ]);
+    expect(stub.lastFieldFor("title")).toBe("b");
+  });
+
+  it("a batch of test ops alone writes no column", async () => {
+    stub.setRow({
+      id: "p1",
+      createdAt: new Date(0),
+      updatedAt: new Date(0),
+      metadata: { x: 1 },
+      data: {},
+    });
+    await adapter.patch(makeModel(), [
+      { op: "test", path: "/metadata/x", value: 1 } as any,
+    ]);
+    expect(stub.lastFieldFor("metadata")).toBeUndefined();
+    expect(stub.lastFieldFor("data")).toBeUndefined();
+  });
+});
+
 describe("saveDiff — a nullish pair is not a change", () => {
   let adapter: BackendAdapter;
   let stub: ReturnType<typeof createKnexStub>;
