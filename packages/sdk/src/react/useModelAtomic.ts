@@ -145,6 +145,36 @@ export function cancelCoalesced(notify: () => void): void {
   coalescedNotifies.delete(notify);
 }
 
+// ─── One "change" listener per model ────────────────────────────────────────
+//
+// Every atomic reader of a model shares one listener on it, so adding or
+// removing a reader never touches the model's emitter unless it is the first
+// or the last.
+
+type ModelReader = () => void;
+
+const watched = new WeakMap<Model, { readers: Set<ModelReader>; listener: () => void }>();
+
+function watch(model: Model, reader: ModelReader): () => void {
+  let entry = watched.get(model);
+  if (!entry) {
+    const readers = new Set<ModelReader>();
+    const listener = () => {
+      for (const read of [...readers]) read();
+    };
+    entry = { readers, listener };
+    watched.set(model, entry);
+    model.on("change", listener);
+  }
+  const { readers, listener } = entry;
+  readers.add(reader);
+  return () => {
+    if (!readers.delete(reader) || readers.size) return;
+    model.off("change", listener);
+    watched.delete(model);
+  };
+}
+
 export interface UseModelAtomicOptions<V = unknown> {
   compareFn?: (a: V, b: V) => boolean;
   /** Delay change notifications by N ms, resetting on each model change. */
@@ -249,11 +279,11 @@ export function useModelAtomic<V = unknown>(
       } else {
         notify = cb;
       }
-      model.on("change", notify);
+      const release = watch(model, notify);
       return () => {
         if (timer) clearTimeout(timer);
         if (coalesced) cancelCoalesced(cb);
-        model.off("change", notify);
+        release();
       };
     },
     [model, isReactive, debounceMs, coalesced],
@@ -377,64 +407,49 @@ export function useModelsAtomic<V = unknown>(
       } else {
         notify = cb;
       }
-      const subscribed: Model[] = [];
-      for (const model of models) {
-        if (!isLiveModel(model)) continue;
-        model.on("change", notify);
-        subscribed.push(model);
-      }
+      const releases: (() => void)[] = [];
+      for (const model of new Set(models))
+        if (isLiveModel(model)) releases.push(watch(model, notify));
       return () => {
         if (timer) clearTimeout(timer);
         if (coalesced) cancelCoalesced(cb);
-        for (const model of subscribed) {
-          model.off("change", notify);
-        }
+        for (const release of releases) release();
       };
     },
     [models, debounceMs, coalesced],
   );
 
-  // Identity-stable cache: same length AND every position's value
-  // `Object.is`- or compareFn-equal to the cached entry → reuse the
-  // prior array reference so consumers' useMemo / useEffect deps
-  // bail. New array only when a real value moved.
+  // Identity-stable cache: every slot's value `Object.is`- or
+  // compareFn-equal to the cached entry → reuse the prior array
+  // reference so consumers' useMemo / useEffect deps bail. New array
+  // only when a real value moved. Every snapshot reads every slot: a
+  // field set in place before save() announces no change until the
+  // server answers, and the next render must still show it.
   const cacheRef = useRef<readonly (V | undefined)[]>(
     EMPTY_VALUES as readonly (V | undefined)[],
   );
 
   const getSnapshot = useCallback((): readonly (V | undefined)[] => {
     const cached = cacheRef.current;
-    if (models.length === 0) {
-      if (cached.length === 0) return cached;
-      const empty = EMPTY_VALUES as readonly (V | undefined)[];
-      cacheRef.current = empty;
-      return empty;
-    }
     const next: (V | undefined)[] = new Array(models.length);
-    let same = cached.length === models.length;
+    let kept = cached.length === models.length;
     for (let i = 0; i < models.length; i++) {
       const model = models[i];
       const value = model ? (getAtPath(model, path) as V | undefined) : undefined;
       next[i] = value;
-      if (!same) continue;
+      if (!kept) continue;
       const prev = cached[i];
-      if (Object.is(prev, value)) continue;
-      if (prev === undefined || value === undefined) {
-        same = false;
-        continue;
-      }
-      if (!compareFn(prev, value)) {
-        same = false;
-        continue;
-      }
-      // Structurally equal — keep the cached reference at this slot
-      // (matches single-model `useModelAtomic` semantics).
-      next[i] = prev;
+      if (
+        Object.is(prev, value) ||
+        (prev !== undefined && value !== undefined && compareFn(prev, value))
+      )
+        next[i] = prev;
+      else kept = false;
     }
-    if (same) return cached;
-    const frozen = Object.freeze(next) as readonly (V | undefined)[];
-    cacheRef.current = frozen;
-    return frozen;
+    if (kept) return cached;
+    const values = Object.freeze(next) as readonly (V | undefined)[];
+    cacheRef.current = values;
+    return values;
   }, [models, path, compareFn]);
 
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
