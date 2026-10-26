@@ -143,6 +143,25 @@ describe("SocketTransport — hello/resync protocol", () => {
     expect(t.connection.state.status).toBe("connected");
   });
 
+  it("holds a call started on connected until the hello is answered", async () => {
+    const t = makeTransport(async () => "tok");
+    t.on("connected", () => {
+      void t.get("/posts").catch(() => {});
+    });
+    currentSocket.connect();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const sent = () => currentSocket.emits.map((e) => e.event);
+    expect(sent()).toContain("hello");
+    expect(sent()).not.toContain("call");
+
+    ackHello("u-1");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(sent().indexOf("call")).toBeGreaterThan(sent().indexOf("hello"));
+  });
+
   it("emits hello with the token after connect and resolves the session on ack", async () => {
     const t = makeTransport(async () => "tok-1");
     currentSocket.connect();
