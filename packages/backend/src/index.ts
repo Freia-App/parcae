@@ -17,6 +17,9 @@ export {
 } from "./config";
 export type { Config, RuntimeFlags } from "./config";
 
+// Database pools
+export { databaseConfig, databasePoolMax } from "./database";
+
 // Server
 export { createServer_ } from "./server";
 export type { TrustedOriginCheck } from "./server";
