@@ -47,6 +47,7 @@ export async function addJobIfNotExists(
     jobId: string;
     removeOnComplete?: number | boolean;
     removeOnFail?: number | boolean;
+    priority?: number;
   },
 ): Promise<Job | null> {
   const { jobId } = options;
@@ -78,6 +79,7 @@ export async function addJobIfNotExists(
     jobId,
     removeOnComplete: options.removeOnComplete ?? 100,
     removeOnFail: options.removeOnFail ?? 50,
+    ...(options.priority === undefined ? {} : { priority: options.priority }),
   });
   recentlyQueued.set(cacheKey, Date.now());
   return added;

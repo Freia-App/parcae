@@ -157,6 +157,14 @@ export interface EnqueueOptions {
   removeOnComplete?: number | boolean;
   /** Max failed jobs to keep. Default: 50 */
   removeOnFail?: number | boolean;
+  /**
+   * BullMQ priority: 1 runs first, up to 2,097,151, first come first served
+   * within a number. A job without one runs ahead of every prioritised job,
+   * so a caller ordering its jobs sets it here, where the job is added,
+   * rather than changing it after: in between, a free worker takes the job
+   * ahead of the order.
+   */
+  priority?: number;
 }
 
 /**
@@ -199,17 +207,21 @@ export async function enqueue(
   }
 
   data = stampJobContext(data);
+  const priority =
+    options.priority === undefined ? {} : { priority: options.priority };
   if (options.jobId) {
     return await addJobIfNotExists(queue, name, data, {
       jobId: options.jobId.replace(/:/g, "."),
       removeOnComplete: options.removeOnComplete,
       removeOnFail: options.removeOnFail,
+      ...priority,
     });
   }
 
   return await queue.add(name, data, {
     removeOnComplete: options.removeOnComplete ?? 100,
     removeOnFail: options.removeOnFail ?? 50,
+    ...priority,
   });
 }
 
