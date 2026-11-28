@@ -973,11 +973,12 @@ export function createApp(config: AppConfig): ParcaeApp {
 
       // ── Step 3: Connect database ───────────────────────────────────
       // A schema-only run reads through its write pool: it opens one pool.
+      const schemaOnly = process.env.SCHEMA_ONLY === "true";
       const dbPoolMax = databasePoolMax();
       const writeDb = knex(databaseConfig(envConfig.DATABASE_URL, dbPoolMax));
       resources.writeDb = writeDb;
       let readDb: ReturnType<typeof knex>;
-      if (envConfig.DATABASE_READ_URL && process.env.SCHEMA_ONLY !== "true") {
+      if (envConfig.DATABASE_READ_URL && !schemaOnly) {
         readDb = knex(databaseConfig(envConfig.DATABASE_READ_URL, dbPoolMax));
       } else {
         readDb = writeDb;
@@ -1085,7 +1086,7 @@ export function createApp(config: AppConfig): ParcaeApp {
       // migrations, then ensureAllTables - and exits instead of
       // serving. Failure modes stay loud: a throwing migration rejects
       // start() and the process exits non-zero.
-      if (process.env.SCHEMA_ONLY === "true") {
+      if (schemaOnly) {
         if (!ensureSchema) {
           throw new Error("SCHEMA_ONLY=true requires ENSURE_SCHEMA=true");
         }

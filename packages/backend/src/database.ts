@@ -16,8 +16,7 @@ const SCHEMA_ONLY_POOL_MAX = 4;
 /**
  * The most connections each of this process's pools may hold. DB_POOL_MAX
  * sets it (default 25: a job-running daemon exhausted the old hardcoded 10
- * when many scheduled jobs fired in the same minute). A SCHEMA_ONLY run opens
- * one pool of SCHEMA_ONLY_POOL_MAX, whatever DB_POOL_MAX says.
+ * when many scheduled jobs fired in the same minute).
  */
 export function databasePoolMax(env: NodeJS.ProcessEnv = process.env): number {
   if (env.SCHEMA_ONLY === "true") return SCHEMA_ONLY_POOL_MAX;
