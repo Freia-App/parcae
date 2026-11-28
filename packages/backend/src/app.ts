@@ -110,6 +110,7 @@ import { runMigrations } from "./adapters/migrations";
 import { discoverMigrations } from "./adapters/migration-discovery";
 import type { AuthAdapter, AuthSession } from "./auth";
 import knex from "knex";
+import { databaseConfig, databasePoolMax } from "./database";
 import { observeQueries } from "./query-timing";
 import { shutdownResources } from "./shutdown";
 import type { ShutdownResources } from "./shutdown";
@@ -971,30 +972,13 @@ export function createApp(config: AppConfig): ParcaeApp {
       }
 
       // ── Step 3: Connect database ───────────────────────────────────
-      // Postgres connection-pool size. The prior hardcoded max of 10 was
-      // exhausted when many scheduled jobs fired in the same minute on the
-      // daemon (which runs every job worker concurrently), so acquiring a
-      // connection timed out. Default raised to 25 so the fix does not
-      // depend on setting an env; DB_POOL_MAX overrides it per-deployment.
-      const dbPoolMax = Math.max(2, Number(process.env.DB_POOL_MAX) || 25);
-
-      // A failed query's error is logged whole, and Knex would otherwise write
-      // its bound values (tokens, secrets, a row's fields) into the message.
-      const writeDb = knex({
-        client: "pg",
-        connection: envConfig.DATABASE_URL,
-        pool: { min: 2, max: dbPoolMax },
-        compileSqlOnError: false,
-      });
+      // A schema-only run reads through its write pool: it opens one pool.
+      const dbPoolMax = databasePoolMax();
+      const writeDb = knex(databaseConfig(envConfig.DATABASE_URL, dbPoolMax));
       resources.writeDb = writeDb;
       let readDb: ReturnType<typeof knex>;
-      if (envConfig.DATABASE_READ_URL) {
-        readDb = knex({
-          client: "pg",
-          connection: envConfig.DATABASE_READ_URL,
-          pool: { min: 2, max: dbPoolMax },
-          compileSqlOnError: false,
-        });
+      if (envConfig.DATABASE_READ_URL && process.env.SCHEMA_ONLY !== "true") {
+        readDb = knex(databaseConfig(envConfig.DATABASE_READ_URL, dbPoolMax));
       } else {
         readDb = writeDb;
       }

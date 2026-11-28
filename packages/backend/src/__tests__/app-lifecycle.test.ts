@@ -145,6 +145,7 @@ vi.mock("../services/queue", async (importOriginal) => ({
   addJobIfNotExists: vi.fn(),
 }));
 vi.mock("../services/change-bus", () => ({ ChangeBus: mocks.ChangeBus }));
+vi.mock("../adapters/migrations", () => ({ runMigrations: vi.fn(async () => {}) }));
 vi.mock("../server", () => ({
   createServer_: mocks.createServer_,
   listenServer: mocks.listenServer,
@@ -224,6 +225,46 @@ describe("application lifecycle", () => {
       ]);
     }
     await app.stop();
+  });
+
+  // Against a database with no pooler every pooled connection counts toward
+  // max_connections, and the deploy's one-shot schema task is the process
+  // that least needs a server's two pools.
+  const poolsOpened = () =>
+    (mocks.knex.mock.calls as unknown as Array<[{ connection: string; pool: object }]>).map(
+      ([config]) => [config.connection, config.pool],
+    );
+
+  it("a server opens a write and a read pool of DB_POOL_MAX each", async () => {
+    vi.stubEnv("DATABASE_READ_URL", "postgres://replica.invalid/db");
+    vi.stubEnv("DB_POOL_MAX", "7");
+    const app = createApp({ models: [] });
+    await app.start({ port: 4000 });
+    expect(poolsOpened()).toEqual([
+      ["postgres://unused/test", { min: 2, max: 7 }],
+      ["postgres://replica.invalid/db", { min: 2, max: 7 }],
+    ]);
+    await app.stop();
+  });
+
+  it("a schema-only run opens one pool of four, whatever the read URL and DB_POOL_MAX", async () => {
+    vi.stubEnv("DATABASE_READ_URL", "postgres://replica.invalid/db");
+    vi.stubEnv("DB_POOL_MAX", "25");
+    vi.stubEnv("ENSURE_SCHEMA", "true");
+    vi.stubEnv("SCHEMA_ONLY", "true");
+    const exited = new Error("exited");
+    const exit = vi.spyOn(process, "exit").mockImplementation(() => {
+      throw exited;
+    });
+    try {
+      await expect(createApp({ models: [] }).start()).rejects.toBe(exited);
+      expect(exit).toHaveBeenCalledWith(0);
+      expect(poolsOpened()).toEqual([
+        ["postgres://unused/test", { min: 2, max: 4 }],
+      ]);
+    } finally {
+      exit.mockRestore();
+    }
   });
 
   it("passes stop({ drainTimeoutMs }) through to the queue drain", async () => {
