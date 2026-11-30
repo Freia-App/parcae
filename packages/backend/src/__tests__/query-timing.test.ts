@@ -70,3 +70,22 @@ it("names a table whose quoted name has a hyphen", () => {
     table: "chat-messages",
   });
 });
+
+it("names a statement its session's limit cancelled; any other cancel is a failed query", () => {
+  const db = new EventEmitter();
+  observeQueries(db, "write");
+  const cancel = (uid: string, reason: string) => {
+    db.emit("query", { __knexQueryUid: uid, method: "raw", sql: "select pg_sleep(1)" });
+    db.emit("query-error", Object.assign(new Error(`select pg_sleep(1) - canceling statement due to ${reason}`), { code: "57014" }), {
+      __knexQueryUid: uid,
+      method: "raw",
+      sql: "select pg_sleep(1)",
+    });
+  };
+  cancel("c1", "statement timeout");
+  cancel("c2", "user request");
+  expect(logs.lines.map((l) => [l.msg, l.errorCode])).toEqual([
+    ["query cancelled by statement timeout", "57014"],
+    ["query failed", "57014"],
+  ]);
+});

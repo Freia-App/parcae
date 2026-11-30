@@ -2,7 +2,8 @@
  * @parcae/backend — slow and failed query lines.
  *
  * A line for every query Knex sends that fails, and every one slower than
- * 500 ms, naming the table, method, duration and pool. A slow line never
+ * 500 ms, naming the table, method, duration and pool; a failed one that
+ * the session's statement_timeout cancelled says so. A slow line never
  * carries the SQL; a failed one carries the error, whose message Knex writes
  * with the statement and whose detail can quote a row. A pool that cannot hand out
  * a connection fails before any query is sent, so it writes nothing here.
@@ -25,6 +26,17 @@ interface KnexQuery {
 
 interface QueryEvents {
   on(event: string, listener: (...args: any[]) => void): unknown;
+}
+
+// 57014 is also a cancel someone asked for (pg_cancel_backend, a client's
+// cancel); only the message tells the session's own limit apart.
+function cancelledByStatementTimeout(error: unknown): boolean {
+  const { code, message } = (error ?? {}) as { code?: unknown; message?: unknown };
+  return (
+    code === "57014" &&
+    typeof message === "string" &&
+    message.includes("statement timeout")
+  );
 }
 
 export function observeQueries(db: QueryEvents, pool: "read" | "write"): void {
@@ -60,6 +72,11 @@ export function observeQueries(db: QueryEvents, pool: "read" | "write"): void {
     }
   });
   db.on("query-error", (error: unknown, query: KnexQuery) => {
-    log.error("[db] query failed", { ...fields(query, take(query)), error });
+    log.error(
+      cancelledByStatementTimeout(error)
+        ? "[db] query cancelled by statement timeout"
+        : "[db] query failed",
+      { ...fields(query, take(query)), error },
+    );
   });
 }

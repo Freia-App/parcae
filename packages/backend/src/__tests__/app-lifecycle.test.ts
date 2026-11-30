@@ -231,9 +231,15 @@ describe("application lifecycle", () => {
   // max_connections, and the deploy's one-shot schema task is the process
   // that least needs a server's two pools.
   const poolsOpened = () =>
-    (mocks.knex.mock.calls as unknown as Array<[{ connection: string; pool: object }]>).map(
-      ([config]) => [config.connection, config.pool],
-    );
+    (
+      mocks.knex.mock.calls as unknown as Array<
+        [{ connection: { connectionString: string; statement_timeout?: number }; pool: { min: number; max: number } }]
+      >
+    ).map(([{ connection, pool }]) => [
+      connection.connectionString,
+      { min: pool.min, max: pool.max },
+      connection.statement_timeout ?? null,
+    ]);
 
   it("a server opens a write and a read pool of DB_POOL_MAX each", async () => {
     vi.stubEnv("DATABASE_READ_URL", "postgres://replica.invalid/db");
@@ -241,9 +247,25 @@ describe("application lifecycle", () => {
     const app = createApp({ models: [] });
     await app.start({ port: 4000 });
     expect(poolsOpened()).toEqual([
-      ["postgres://unused/test", { min: 2, max: 7 }],
-      ["postgres://replica.invalid/db", { min: 2, max: 7 }],
+      ["postgres://unused/test", { min: 2, max: 7 }, 120_000],
+      ["postgres://replica.invalid/db", { min: 2, max: 7 }, 120_000],
     ]);
+    await app.stop();
+  });
+
+  it("a process that runs jobs gives its sessions the job limits", async () => {
+    vi.stubEnv("RUN_SERVER", "false");
+    vi.stubEnv("RUN_JOBS", "true");
+    vi.stubEnv("RUN_CRONS", "false");
+    const app = createApp({ models: [] });
+    await app.start();
+    const calls = mocks.knex.mock.calls as unknown as Array<
+      [{ connection: Record<string, unknown> }]
+    >;
+    expect(calls[0]?.[0].connection).toMatchObject({
+      statement_timeout: 300_000,
+      idle_in_transaction_session_timeout: 300_000,
+    });
     await app.stop();
   });
 
@@ -260,7 +282,7 @@ describe("application lifecycle", () => {
       await expect(createApp({ models: [] }).start()).rejects.toBe(exited);
       expect(exit).toHaveBeenCalledWith(0);
       expect(poolsOpened()).toEqual([
-        ["postgres://unused/test", { min: 2, max: 4 }],
+        ["postgres://unused/test", { min: 2, max: 4 }, null],
       ]);
     } finally {
       exit.mockRestore();
