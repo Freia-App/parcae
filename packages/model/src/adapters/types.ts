@@ -383,6 +383,11 @@ export interface QueryChain<T> {
   // Terminal — execute the query
   find(): Promise<T[]>;
   first(): Promise<T | null>;
+  /**
+   * Server only: the rows as the data their models would be built from,
+   * without the models (the backend's `findRowData`).
+   */
+  findData?(): Promise<Record<string, any>[]>;
   count(): Promise<number>;
   sum(column: string): Promise<number>;
 

@@ -91,4 +91,13 @@ describePostgres("findRowData", () => {
     expect(rows[0]?.takenAt).toBeInstanceOf(Date);
     expect(rows[1]?.note).toBe("kept");
   });
+
+  it("reads the same rows through a model's own where(), as app code calls it", async () => {
+    await db("readings").insert([
+      { id: "r1", org: "o1", takenAt: null, value: JSON.stringify(1), detail: JSON.stringify({}), owner: "w1", data: JSON.stringify({}) },
+    ]);
+    const Bound = ReadingM.bind(adapter as any);
+    const rows = await findRowData(Bound.where("org", "o1"));
+    expect(rows.map((row) => [row.id, row.owner])).toEqual([["r1", "w1"]]);
+  });
 });

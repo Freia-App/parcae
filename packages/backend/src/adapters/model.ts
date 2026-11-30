@@ -415,9 +415,10 @@ function rowData(
 export async function findRowData(
   query: QueryChain<any>,
 ): Promise<Record<string, any>[]> {
-  const modelClass = query.__modelClass as ModelConstructor<any>;
-  const rows = await query.exec();
-  return Array.isArray(rows) ? rows.map((row) => rowData(modelClass, row)) : [];
+  if (!query.findData) {
+    throw new Error("findRowData needs a server query");
+  }
+  return query.findData();
 }
 
 /**
@@ -1695,6 +1696,13 @@ export class BackendAdapter implements ModelAdapter {
     chain.first = async (): Promise<WithRefs<T> | null> => {
       const row = await knexQuery.first();
       return row ? hydrate(modelClass, this, row) : null;
+    };
+
+    chain.findData = async (): Promise<Record<string, any>[]> => {
+      const rows = await knexQuery;
+      return Array.isArray(rows)
+        ? rows.map((row: any) => rowData(modelClass, row))
+        : [];
     };
 
     chain.count = async (column?: string): Promise<number> => {
