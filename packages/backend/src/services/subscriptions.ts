@@ -461,6 +461,8 @@ const DEFAULT_MAX_SUBSCRIPTIONS_PER_SOCKET = 500;
 const DEFAULT_DEBOUNCE_MS = 25;
 const DEFAULT_MAX_WAIT_MS = 100;
 const DEFAULT_REEVAL_CONCURRENCY = 8;
+// Bindings in one insert probe; a bigger burst re-runs the list instead.
+const MAX_INSERT_PROBE_IDS = 1_000;
 
 const EMPTY_EXPAND: readonly ResolvedExpand[] = Object.freeze([]);
 
@@ -874,10 +876,12 @@ export class QuerySubscriptionManager {
 
   private _requiresFullReeval(cached: CachedQuery, change: Change): boolean {
     // A new row changes a list only when it passes the list's filter, which
-    // the root refresh asks of that one row before re-running the list. Re-
-    // running every open list of the type on each insert pinned a production
-    // API's CPU for a minute while one lab report filed 60 results.
-    if (change.op === "insert") return false;
+    // the insert probe asks before re-running the list. Re-running every open
+    // list of the type on each insert pinned a production API's CPU for a
+    // minute while one lab report filed 60 results. A page past the first
+    // still re-runs: a new row sorted ahead of it shifts the page, and the
+    // probe, which keeps the offset, would find nothing.
+    if (change.op === "insert") return cached.dependency.hasOffset;
     if (change.op !== "update") return true;
     if (cached.dependency.hasOffset || cached.dependency.hasOpaqueOrder) {
       return true;
@@ -1001,7 +1005,13 @@ export class QuerySubscriptionManager {
         if (full) {
           await this._reeval(cached);
         } else {
-          for (const change of root) {
+          const inserts = root.filter((change) => change.op === "insert");
+          if (inserts.length > 0 && (await this._insertsMatch(cached, inserts))) {
+            await this._reeval(cached);
+            didFullReeval = true;
+          }
+          for (const change of didFullReeval ? [] : root) {
+            if (change.op === "insert") continue;
             if (await this._refreshRoot(cached, change.id)) {
               didFullReeval = true;
               break;
@@ -1127,6 +1137,30 @@ export class QuerySubscriptionManager {
       this._emit(cached, { ops: [{ op: "update", id, patch }] });
     }
     return false;
+  }
+
+  /**
+   * Whether any new row passes the list's filter: one query for the whole
+   * burst, so a transaction that inserts a thousand rows asks once per open
+   * list, not once per row. Past MAX_INSERT_PROBE_IDS the list just re-runs.
+   */
+  private async _insertsMatch(
+    cached: CachedQuery,
+    inserts: Change[],
+  ): Promise<boolean> {
+    if (inserts.length > MAX_INSERT_PROBE_IDS) return true;
+    const query = cached.query
+      .clone()
+      .whereIn(
+        "id",
+        inserts.map((change) => change.id),
+      )
+      .clearLimit()
+      .limit(1);
+    const adapter = this._queryAdapter(cached.query);
+    return adapter?.executeSubscriptionQuery
+      ? (await adapter.executeSubscriptionQuery(query)).length > 0
+      : Boolean(await query.first());
   }
 
   /** Rehydrate only cached parents that point at the changed target row. */

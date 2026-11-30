@@ -117,12 +117,12 @@ function createTrackedQuerySource(
 ) {
   let currentResults = initialResults;
   let nextFirstError: Error | null = null;
-  const calls = { find: 0, first: [] as Array<string | null> };
+  const calls = { find: 0, first: [] as Array<string | string[] | null> };
   const wrap = (item: Record<string, any>) => ({
     __data: item,
     sanitize: () => item,
   });
-  const makeChain = (id: string | null = null): any => {
+  const makeChain = (id: string | string[] | null = null): any => {
     const chain: any = {
       __adapter: options.adapter,
       __modelClass: { type: modelType },
@@ -146,11 +146,16 @@ function createTrackedQuerySource(
           nextFirstError = null;
           throw error;
         }
-        const item = currentResults.find((row) => row.id === id);
+        const item = currentResults.find((row) =>
+          Array.isArray(id) ? id.includes(row.id) : row.id === id,
+        );
         return item ? wrap(item) : null;
       },
       where: (field: string, value: unknown) =>
         field === "id" ? makeChain(String(value)) : chain,
+      whereIn: (field: string, values: string[]) =>
+        field === "id" ? makeChain(values) : chain,
+      limit: () => chain,
     };
     return chain;
   };
@@ -1077,8 +1082,38 @@ describe("QuerySubscriptionManager", () => {
       });
       await tick();
 
-      expect(tracked.calls).toEqual({ find: 1, first: ["p9"] });
+      expect(tracked.calls).toEqual({ find: 1, first: [["p9"]] });
       expect(emitted).toEqual([]);
+    });
+
+    it("re-runs a page past the first for an inserted row", async () => {
+      const tracked = createTrackedQuerySource("project", [
+        row("p3", { name: "C" }),
+      ]);
+      await manager.subscribe({
+        socketId: "s1",
+        query: tracked.query,
+        steps: [
+          { method: "limit", args: [2] },
+          { method: "offset", args: [2] },
+        ],
+      });
+      // A row sorted ahead of the page pushes another one onto it.
+      tracked.setResults([row("p2", { name: "B" })]);
+
+      manager.onModelChange("project", {
+        table: "projects",
+        op: "insert",
+        id: "p0",
+        changedFields: null,
+      });
+      await tick();
+
+      expect(tracked.calls).toEqual({ find: 2, first: [] });
+      expect(emitted[0]!.data.ops).toEqual([
+        { op: "add", id: "p2", data: { id: "p2", name: "B" } },
+        { op: "remove", id: "p3" },
+      ]);
     });
 
     it("re-runs the list for an inserted row the query matches", async () => {
@@ -1096,7 +1131,7 @@ describe("QuerySubscriptionManager", () => {
       });
       await tick();
 
-      expect(tracked.calls).toEqual({ find: 2, first: ["p2"] });
+      expect(tracked.calls).toEqual({ find: 2, first: [["p2"]] });
       expect(emitted[0]!.data.ops).toEqual([
         { op: "add", id: "p2", data: { id: "p2", name: "B" } },
       ]);
@@ -1530,6 +1565,34 @@ describe("QuerySubscriptionManager", () => {
       expect(emitted[0]!.data.ops[0].patch).toEqual([
         { op: "replace", path: "/name", value: "B" },
       ]);
+    });
+
+    it("asks once for a burst of inserted rows, not once per row", async () => {
+      const fast = new QuerySubscriptionManager(
+        (socketId, event, data) => {
+          emitted.push({ socketId, event, data });
+        },
+        { debounceMs: 30, maxWaitMs: 120 },
+      );
+      const tracked = createTrackedQuerySource("project", [row("p1")]);
+      await fast.subscribe({ socketId: "s1", query: tracked.query });
+
+      for (const id of ["p7", "p8", "p9", "p10"]) {
+        fast.onModelChange("project", {
+          table: "projects",
+          op: "insert",
+          id,
+          changedFields: null,
+        });
+      }
+      await new Promise((r) => setTimeout(r, 70));
+
+      // The leading edge asks for the first; the rest go in one probe.
+      expect(tracked.calls).toEqual({
+        find: 1,
+        first: [["p7"], ["p8", "p9", "p10"]],
+      });
+      expect(emitted).toEqual([]);
     });
 
     it("collapses a burst of onModelChange into a single re-eval", async () => {
