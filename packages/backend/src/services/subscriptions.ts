@@ -461,6 +461,8 @@ const DEFAULT_MAX_SUBSCRIPTIONS_PER_SOCKET = 500;
 const DEFAULT_DEBOUNCE_MS = 25;
 const DEFAULT_MAX_WAIT_MS = 100;
 const DEFAULT_REEVAL_CONCURRENCY = 8;
+// Bindings in one insert probe; a bigger burst re-runs the list instead.
+const MAX_INSERT_PROBE_IDS = 1_000;
 
 const EMPTY_EXPAND: readonly ResolvedExpand[] = Object.freeze([]);
 
@@ -873,6 +875,9 @@ export class QuerySubscriptionManager {
   // ── Re-evaluation ──────────────────────────────────────────────────
 
   private _requiresFullReeval(cached: CachedQuery, change: Change): boolean {
+    // A new row changes a list only when it passes the list's filter, which
+    // the insert probe asks first, whatever page the list shows.
+    if (change.op === "insert") return false;
     if (change.op !== "update") return true;
     if (cached.dependency.hasOffset || cached.dependency.hasOpaqueOrder) {
       return true;
@@ -996,10 +1001,17 @@ export class QuerySubscriptionManager {
         if (full) {
           await this._reeval(cached);
         } else {
-          for (const change of root) {
-            if (await this._refreshRoot(cached, change.id)) {
-              didFullReeval = true;
-              break;
+          const inserts = root.filter((change) => change.op === "insert");
+          if (inserts.length > 0 && (await this._insertsMatch(cached, inserts))) {
+            await this._reeval(cached);
+            didFullReeval = true;
+          } else {
+            for (const change of root) {
+              if (change.op === "insert") continue;
+              if (await this._refreshRoot(cached, change.id)) {
+                didFullReeval = true;
+                break;
+              }
             }
           }
           if (!didFullReeval) {
@@ -1096,14 +1108,10 @@ export class QuerySubscriptionManager {
   private async _refreshRoot(cached: CachedQuery, id: string): Promise<boolean> {
     if (cached.subscribers.size === 0) return false;
     const generation = cached.generation;
-    const query = cached.query
-      .clone()
-      .where("id", id)
-      .clearLimit();
-    const adapter = this._queryAdapter(cached.query);
-    const model = adapter?.executeSubscriptionQuery
-      ? (await adapter.executeSubscriptionQuery(query.limit(1)))[0] ?? null
-      : await query.first();
+    const model = await this._firstRow(
+      cached,
+      cached.query.clone().where("id", id),
+    );
     if (!this._isCurrent(cached, generation)) return false;
 
     const previous = cached.result.get(id);
@@ -1122,6 +1130,36 @@ export class QuerySubscriptionManager {
       this._emit(cached, { ops: [{ op: "update", id, patch }] });
     }
     return false;
+  }
+
+  /**
+   * The first row of the list's own scoped query, narrowed to some ids, on
+   * any page: with its limit and offset dropped, it says whether a row passes
+   * the list's filter.
+   */
+  private async _firstRow(cached: CachedQuery, narrowed: QueryChain<any>) {
+    const query = narrowed.clearLimit().offset(0).limit(1);
+    const adapter = this._queryAdapter(cached.query);
+    return adapter?.executeSubscriptionQuery
+      ? ((await adapter.executeSubscriptionQuery(query))[0] ?? null)
+      : await query.first();
+  }
+
+  /**
+   * Whether any new row passes the list's filter, asked once for the rows
+   * that arrive together: a transaction inserting a thousand rows costs one
+   * query per open list, not one per row.
+   */
+  private async _insertsMatch(
+    cached: CachedQuery,
+    inserts: Change[],
+  ): Promise<boolean> {
+    if (cached.subscribers.size === 0) return false;
+    if (inserts.length > MAX_INSERT_PROBE_IDS) return true;
+    const ids = inserts.map((change) => change.id);
+    return Boolean(
+      await this._firstRow(cached, cached.query.clone().whereIn("id", ids)),
+    );
   }
 
   /** Rehydrate only cached parents that point at the changed target row. */
