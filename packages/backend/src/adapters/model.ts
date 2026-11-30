@@ -318,23 +318,9 @@ function resolveColType(col: ColumnType): string {
 }
 
 /**
- * Hydrate a DB row into a Model instance.
- * Unpacks the `data` JSONB overflow column into top-level fields and
- * delegates to `Model.hydrate` so field-initializer defaults don't
- * clobber the data coming from the DB.
- *
- * Overflow-merge ordering
- * ───────────────────────
- * Declared schema columns are the source of truth. The `data` JSONB
- * overflow is only allowed to fill keys that don't have a column. This
- * matters whenever a column is promoted from overflow to first-class
- * after rows already exist in production: the migration adds the
- * column with whatever value `serialize()` writes to it, but the old
- * value lingers in the `data` blob too. Without this filter, the next
- * `PATCH` would update the column → readback would `Object.assign` the
- * stale JSON copy back over the new column value → the change appears
- * to revert. `save()` rewrites the blob and resolves the drift, but
- * `patch()` is incremental and never touches `data`.
+ * Hydrate a DB row into a Model instance: its data (`rowData`), through
+ * `Model.hydrate` so field-initializer defaults don't clobber the data
+ * coming from the DB.
  */
 function hydrate<T extends Model>(
   modelClass: ModelConstructor<T>,
@@ -350,8 +336,22 @@ function hydrate<T extends Model>(
 }
 
 /**
- * A row's data as `hydrate` builds its model from: overflow unpacked,
- * columns coerced to their types, timestamps set.
+ * A row's data as a model is built from: the `data` JSONB overflow
+ * column unpacked into top-level fields, columns coerced to their types,
+ * timestamps set.
+ *
+ * Overflow-merge ordering
+ * ───────────────────────
+ * Declared schema columns are the source of truth. The `data` JSONB
+ * overflow is only allowed to fill keys that don't have a column. This
+ * matters whenever a column is promoted from overflow to first-class
+ * after rows already exist in production: the migration adds the
+ * column with whatever value `serialize()` writes to it, but the old
+ * value lingers in the `data` blob too. Without this filter, the next
+ * `PATCH` would update the column → readback would `Object.assign` the
+ * stale JSON copy back over the new column value → the change appears
+ * to revert. `save()` rewrites the blob and resolves the drift, but
+ * `patch()` is incremental and never touches `data`.
  */
 function rowData(
   modelClass: ModelConstructor<any>,
@@ -403,22 +403,6 @@ function rowData(
   data.createdAt = data.createdAt ? new Date(data.createdAt) : new Date();
   data.updatedAt = data.updatedAt ? new Date(data.updatedAt) : new Date();
   return data;
-}
-
-/**
- * A server query's rows as the data its models would be built from, without
- * the models. Building a model defines an accessor per field and copies the
- * row twice, most of the cost of a read over tens of thousands of rows; a
- * read-only pass that never saves or diffs a row does not need one. Ref
- * columns hold their raw ids.
- */
-export async function findRowData(
-  query: QueryChain<any>,
-): Promise<Record<string, any>[]> {
-  if (!query.findData) {
-    throw new Error("findRowData needs a server query");
-  }
-  return query.findData();
 }
 
 /**

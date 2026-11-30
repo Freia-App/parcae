@@ -384,10 +384,14 @@ export interface QueryChain<T> {
   find(): Promise<T[]>;
   first(): Promise<T | null>;
   /**
-   * Server only: the rows as the data their models would be built from,
-   * without the models (the backend's `findRowData`).
+   * Server only: the rows as the data their models are built from, without
+   * the models. Building a model defines an accessor per field and copies
+   * the row twice, most of the cost of a read-only pass over tens of
+   * thousands of rows. Ref columns hold their raw ids. A model with its own
+   * static `hydrate` (one that drops or rewrites a stored value) still
+   * needs `find()`.
    */
-  findData?(): Promise<Record<string, any>[]>;
+  findData(): Promise<Record<string, any>[]>;
   count(): Promise<number>;
   sum(column: string): Promise<number>;
 

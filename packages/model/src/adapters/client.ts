@@ -204,6 +204,10 @@ export class FrontendAdapter implements ModelAdapter {
       };
     }
 
+    chain.findData = async (): Promise<Record<string, any>[]> => {
+      throw new Error(`${modelClass.type}: findData reads rows on the server only`);
+    };
+
     chain.find = async (): Promise<WithRefs<T>[]> => {
       const path = this.resolvePath(modelClass);
       const requestData: Record<string, any> = { __query: steps };
