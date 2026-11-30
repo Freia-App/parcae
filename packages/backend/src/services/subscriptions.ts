@@ -99,6 +99,8 @@ interface CachedQuery {
    * caller actually wants.
    */
   emitOrder: boolean;
+  /** The model's `realtime.probeInserts`: an insert is probed, not re-run. */
+  probeInserts: boolean;
   dependency: {
     hasLimit: boolean;
     hasOffset: boolean;
@@ -412,19 +414,33 @@ function stripVolatilePatchOps(patch: Operation[]): Operation[] {
  *   }
  *   ```
  *  to coalesce writes more aggressively on hot tables.
+ *
+ * `probeInserts: true` lets an insert re-run an open list only when the new
+ * row passes the list's filter. Declare it only on a model whose read scope
+ * reads nothing but the row itself: a scope that reads another table (a team
+ * membership) is re-applied to every open list by the full re-run an insert
+ * otherwise gets, and that is how a list drops rows its reader lost.
  */
 function realtimeOverridesFor(query: QueryChain<any>): {
   debounceMs?: number;
   maxWaitMs?: number;
+  probeInserts?: boolean;
 } {
   const modelClass = query.__modelClass as
-    | { realtime?: { debounceMs?: number; maxWaitMs?: number } }
+    | {
+        realtime?: {
+          debounceMs?: number;
+          maxWaitMs?: number;
+          probeInserts?: boolean;
+        };
+      }
     | undefined;
   const realtime = modelClass?.realtime;
   if (!realtime || typeof realtime !== "object") return {};
-  const out: { debounceMs?: number; maxWaitMs?: number } = {};
+  const out: { debounceMs?: number; maxWaitMs?: number; probeInserts?: boolean } = {};
   if (typeof realtime.debounceMs === "number") out.debounceMs = realtime.debounceMs;
   if (typeof realtime.maxWaitMs === "number") out.maxWaitMs = realtime.maxWaitMs;
+  if (realtime.probeInserts === true) out.probeInserts = true;
   return out;
 }
 
@@ -695,6 +711,7 @@ export class QuerySubscriptionManager {
       result,
       subscribers: new Set(),
       emitOrder,
+      probeInserts: overrides.probeInserts === true,
       dependency,
       creationReconcile: null,
       needsCreationReconcile: false,
@@ -876,8 +893,9 @@ export class QuerySubscriptionManager {
 
   private _requiresFullReeval(cached: CachedQuery, change: Change): boolean {
     // A new row changes a list only when it passes the list's filter, which
-    // the insert probe asks first, whatever page the list shows.
-    if (change.op === "insert") return false;
+    // the insert probe asks first, whatever page the list shows, on a model
+    // that declared its scope reads only the row (realtimeOverridesFor).
+    if (change.op === "insert") return !cached.probeInserts;
     if (change.op !== "update") return true;
     if (cached.dependency.hasOffset || cached.dependency.hasOpaqueOrder) {
       return true;
