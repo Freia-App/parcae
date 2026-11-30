@@ -75,12 +75,11 @@ export function databaseConfig(
 ): Knex.Config {
   return {
     client: "pg",
+    // pg sends a limit only when it is set.
     connection: {
       connectionString: url,
-      ...(timeouts.statementMs ? { statement_timeout: timeouts.statementMs } : {}),
-      ...(timeouts.idleInTransactionMs
-        ? { idle_in_transaction_session_timeout: timeouts.idleInTransactionMs }
-        : {}),
+      statement_timeout: timeouts.statementMs,
+      idle_in_transaction_session_timeout: timeouts.idleInTransactionMs,
     },
     pool: {
       min: 2,
