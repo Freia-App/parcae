@@ -873,6 +873,11 @@ export class QuerySubscriptionManager {
   // ── Re-evaluation ──────────────────────────────────────────────────
 
   private _requiresFullReeval(cached: CachedQuery, change: Change): boolean {
+    // A new row changes a list only when it passes the list's filter, which
+    // the root refresh asks of that one row before re-running the list. Re-
+    // running every open list of the type on each insert pinned a production
+    // API's CPU for a minute while one lab report filed 60 results.
+    if (change.op === "insert") return false;
     if (change.op !== "update") return true;
     if (cached.dependency.hasOffset || cached.dependency.hasOpaqueOrder) {
       return true;

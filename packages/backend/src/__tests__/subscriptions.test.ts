@@ -1063,6 +1063,45 @@ describe("QuerySubscriptionManager", () => {
       });
     });
 
+    it("re-runs nothing for an inserted row outside the query", async () => {
+      const tracked = createTrackedQuerySource("project", [
+        row("p1", { name: "A" }),
+      ]);
+      await manager.subscribe({ socketId: "s1", query: tracked.query });
+
+      manager.onModelChange("project", {
+        table: "projects",
+        op: "insert",
+        id: "p9",
+        changedFields: null,
+      });
+      await tick();
+
+      expect(tracked.calls).toEqual({ find: 1, first: ["p9"] });
+      expect(emitted).toEqual([]);
+    });
+
+    it("re-runs the list for an inserted row the query matches", async () => {
+      const tracked = createTrackedQuerySource("project", [
+        row("p1", { name: "A" }),
+      ]);
+      await manager.subscribe({ socketId: "s1", query: tracked.query });
+      tracked.setResults([row("p1", { name: "A" }), row("p2", { name: "B" })]);
+
+      manager.onModelChange("project", {
+        table: "projects",
+        op: "insert",
+        id: "p2",
+        changedFields: null,
+      });
+      await tick();
+
+      expect(tracked.calls).toEqual({ find: 2, first: ["p2"] });
+      expect(emitted[0]!.data.ops).toEqual([
+        { op: "add", id: "p2", data: { id: "p2", name: "B" } },
+      ]);
+    });
+
     it("falls back to a full query when the changed row leaves membership", async () => {
       const tracked = createTrackedQuerySource("project", [
         row("p1", { name: "A" }),
