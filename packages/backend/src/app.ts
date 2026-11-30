@@ -110,7 +110,7 @@ import { runMigrations } from "./adapters/migrations";
 import { discoverMigrations } from "./adapters/migration-discovery";
 import type { AuthAdapter, AuthSession } from "./auth";
 import knex from "knex";
-import { databaseConfig, databasePoolMax } from "./database";
+import { databaseConfig, databasePoolMax, databaseTimeouts } from "./database";
 import { observeQueries } from "./query-timing";
 import { shutdownResources } from "./shutdown";
 import type { ShutdownResources } from "./shutdown";
@@ -975,11 +975,16 @@ export function createApp(config: AppConfig): ParcaeApp {
       // A schema-only run reads through its write pool: it opens one pool.
       const schemaOnly = process.env.SCHEMA_ONLY === "true";
       const dbPoolMax = databasePoolMax();
-      const writeDb = knex(databaseConfig(envConfig.DATABASE_URL, dbPoolMax));
+      const dbTimeouts = databaseTimeouts(flags.jobs !== false);
+      const writeDb = knex(
+        databaseConfig(envConfig.DATABASE_URL, dbPoolMax, dbTimeouts),
+      );
       resources.writeDb = writeDb;
       let readDb: ReturnType<typeof knex>;
       if (envConfig.DATABASE_READ_URL && !schemaOnly) {
-        readDb = knex(databaseConfig(envConfig.DATABASE_READ_URL, dbPoolMax));
+        readDb = knex(
+          databaseConfig(envConfig.DATABASE_READ_URL, dbPoolMax, dbTimeouts),
+        );
       } else {
         readDb = writeDb;
       }

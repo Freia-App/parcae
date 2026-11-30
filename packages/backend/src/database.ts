@@ -8,6 +8,7 @@
  */
 
 import type { Knex } from "knex";
+import { log, runWithFrame } from "./log";
 
 // Migrations run one at a time, each in one transaction, beside the adapter's
 // own queries; a schema run needs a handful of connections, not a server's.
@@ -23,16 +24,84 @@ export function databasePoolMax(env: NodeJS.ProcessEnv = process.env): number {
   return Math.max(2, Number(env.DB_POOL_MAX) || 25);
 }
 
+/** Server-side limits every session of a pool starts with, in ms; absent is none. */
+export interface DatabaseTimeouts {
+  statementMs?: number;
+  idleInTransactionMs?: number;
+}
+
+// Production is one database with no standby, so one runaway statement or
+// forgotten open transaction holds it for every clinic. Sized from 30 days of
+// production's slow-query lines: outside two event-loop stalls no request's
+// query passed 15 s, and no job's passed 55 s (analytics). Idle in
+// transaction is what Neon ran every session with until the move to Aurora.
+const REQUEST_STATEMENT_MS = 60_000;
+const JOB_STATEMENT_MS = 5 * 60_000;
+const IDLE_IN_TRANSACTION_MS = 5 * 60_000;
+
+/**
+ * The limits for this process's pools. A process that runs the schema step
+ * gets none: a migration's backfill or index build may take as long as the
+ * table needs. One that runs jobs gets the job limit even when it also serves.
+ */
+export function databaseTimeouts(
+  runsJobs: boolean,
+  env: NodeJS.ProcessEnv = process.env,
+): DatabaseTimeouts {
+  if (env.ENSURE_SCHEMA === "true" || env.SCHEMA_ONLY === "true") return {};
+  return {
+    statementMs: runsJobs ? JOB_STATEMENT_MS : REQUEST_STATEMENT_MS,
+    idleInTransactionMs: IDLE_IN_TRANSACTION_MS,
+  };
+}
+
+const IDLE_IN_TRANSACTION_TIMEOUT = "25P03";
+
 /**
  * The Knex config of one pool. The URL goes to pg as it is, so its sslmode
  * decides TLS, and pg verifies the certificate and host name for every mode
  * that asks for TLS against Node's trust store (plus NODE_EXTRA_CA_CERTS).
+ * The limits travel as startup parameters, so no statement runs before them
+ * and a SET LOCAL inside a transaction can still lower or lift one. Neon's
+ * proxy drops them, so a Neon database keeps its own settings.
  */
-export function databaseConfig(url: string, poolMax: number): Knex.Config {
+export function databaseConfig(
+  url: string,
+  poolMax: number,
+  timeouts: DatabaseTimeouts = {},
+): Knex.Config {
   return {
     client: "pg",
-    connection: url,
-    pool: { min: 2, max: poolMax },
+    connection: {
+      connectionString: url,
+      ...(timeouts.statementMs ? { statement_timeout: timeouts.statementMs } : {}),
+      ...(timeouts.idleInTransactionMs
+        ? { idle_in_transaction_session_timeout: timeouts.idleInTransactionMs }
+        : {}),
+    },
+    pool: {
+      min: 2,
+      max: poolMax,
+      // The server ends the session between statements, so no query fails
+      // with the reason: the transaction's next one reads only "not
+      // queryable". The socket's callback carries whichever request opened
+      // the connection, so the line is written outside any frame.
+      afterCreate(
+        connection: NodeJS.EventEmitter,
+        done: (err: Error | null, connection: unknown) => void,
+      ) {
+        connection.on("error", (err: { code?: string }) => {
+          if (err?.code === IDLE_IN_TRANSACTION_TIMEOUT) {
+            runWithFrame(undefined, () =>
+              log.error("[db] connection ended by idle-in-transaction timeout", {
+                idleInTransactionMs: timeouts.idleInTransactionMs ?? null,
+              }),
+            );
+          }
+        });
+        done(null, connection);
+      },
+    },
     // A failed query's error is logged whole, and Knex would otherwise write
     // its bound values (tokens, secrets, a row's fields) into the message.
     compileSqlOnError: false,

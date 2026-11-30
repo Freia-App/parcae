@@ -18,7 +18,12 @@ export {
 export type { Config, RuntimeFlags } from "./config";
 
 // Database pools
-export { databaseConfig, databasePoolMax } from "./database";
+export {
+  databaseConfig,
+  databasePoolMax,
+  databaseTimeouts,
+  type DatabaseTimeouts,
+} from "./database";
 
 // Server
 export { createServer_ } from "./server";

@@ -231,9 +231,15 @@ describe("application lifecycle", () => {
   // max_connections, and the deploy's one-shot schema task is the process
   // that least needs a server's two pools.
   const poolsOpened = () =>
-    (mocks.knex.mock.calls as unknown as Array<[{ connection: string; pool: object }]>).map(
-      ([config]) => [config.connection, config.pool],
-    );
+    (
+      mocks.knex.mock.calls as unknown as Array<
+        [{ connection: { connectionString: string; statement_timeout?: number }; pool: { min: number; max: number } }]
+      >
+    ).map(([{ connection, pool }]) => [
+      connection.connectionString,
+      { min: pool.min, max: pool.max },
+      connection.statement_timeout ?? null,
+    ]);
 
   it("a server opens a write and a read pool of DB_POOL_MAX each", async () => {
     vi.stubEnv("DATABASE_READ_URL", "postgres://replica.invalid/db");
@@ -241,8 +247,8 @@ describe("application lifecycle", () => {
     const app = createApp({ models: [] });
     await app.start({ port: 4000 });
     expect(poolsOpened()).toEqual([
-      ["postgres://unused/test", { min: 2, max: 7 }],
-      ["postgres://replica.invalid/db", { min: 2, max: 7 }],
+      ["postgres://unused/test", { min: 2, max: 7 }, 60_000],
+      ["postgres://replica.invalid/db", { min: 2, max: 7 }, 60_000],
     ]);
     await app.stop();
   });
@@ -260,7 +266,7 @@ describe("application lifecycle", () => {
       await expect(createApp({ models: [] }).start()).rejects.toBe(exited);
       expect(exit).toHaveBeenCalledWith(0);
       expect(poolsOpened()).toEqual([
-        ["postgres://unused/test", { min: 2, max: 4 }],
+        ["postgres://unused/test", { min: 2, max: 4 }, null],
       ]);
     } finally {
       exit.mockRestore();
