@@ -318,10 +318,27 @@ function resolveColType(col: ColumnType): string {
 }
 
 /**
- * Hydrate a DB row into a Model instance.
- * Unpacks the `data` JSONB overflow column into top-level fields and
- * delegates to `Model.hydrate` so field-initializer defaults don't
- * clobber the data coming from the DB.
+ * Hydrate a DB row into a Model instance: its data (`rowData`), through
+ * `Model.hydrate` so field-initializer defaults don't clobber the data
+ * coming from the DB.
+ */
+function hydrate<T extends Model>(
+  modelClass: ModelConstructor<T>,
+  adapter: BackendAdapter,
+  row: Record<string, any>,
+): WithRefs<T> {
+  const data = rowData(modelClass, row);
+  // Static `hydrate` is declared on Model itself but not on the
+  // ModelConstructor interface (it's the constructor's job from the
+  // adapter's POV). Cast to `any` for this single invocation — every
+  // Model subclass inherits the static so the call is sound.
+  return (modelClass as any).hydrate(adapter, data) as WithRefs<T>;
+}
+
+/**
+ * A row's data as a model is built from: the `data` JSONB overflow
+ * column unpacked into top-level fields, columns coerced to their types,
+ * timestamps set.
  *
  * Overflow-merge ordering
  * ───────────────────────
@@ -336,11 +353,10 @@ function resolveColType(col: ColumnType): string {
  * to revert. `save()` rewrites the blob and resolves the drift, but
  * `patch()` is incremental and never touches `data`.
  */
-function hydrate<T extends Model>(
-  modelClass: ModelConstructor<T>,
-  adapter: BackendAdapter,
+function rowData(
+  modelClass: ModelConstructor<any>,
   row: Record<string, any>,
-): WithRefs<T> {
+): Record<string, any> {
   const data = { ...row };
   const schema = modelClass.__schema as SchemaDefinition | undefined;
 
@@ -386,12 +402,7 @@ function hydrate<T extends Model>(
   // Ensure timestamps
   data.createdAt = data.createdAt ? new Date(data.createdAt) : new Date();
   data.updatedAt = data.updatedAt ? new Date(data.updatedAt) : new Date();
-
-  // Static `hydrate` is declared on Model itself but not on the
-  // ModelConstructor interface (it's the constructor's job from the
-  // adapter's POV). Cast to `any` for this single invocation — every
-  // Model subclass inherits the static so the call is sound.
-  return (modelClass as any).hydrate(adapter, data) as WithRefs<T>;
+  return data;
 }
 
 /**
@@ -1669,6 +1680,13 @@ export class BackendAdapter implements ModelAdapter {
     chain.first = async (): Promise<WithRefs<T> | null> => {
       const row = await knexQuery.first();
       return row ? hydrate(modelClass, this, row) : null;
+    };
+
+    chain.findData = async (): Promise<Record<string, any>[]> => {
+      const rows = await knexQuery;
+      return Array.isArray(rows)
+        ? rows.map((row: any) => rowData(modelClass, row))
+        : [];
     };
 
     chain.count = async (column?: string): Promise<number> => {

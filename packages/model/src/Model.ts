@@ -396,6 +396,7 @@ function lazyQuery<T extends Model>(
 
   chain.find = async () => (await resolve()).find();
   chain.first = async () => (await resolve()).first();
+  chain.findData = async () => (await resolve()).findData();
   chain.count = async () => (await resolve()).count();
   chain.sum = async (column: string) => (await resolve()).sum(column);
 
