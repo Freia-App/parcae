@@ -876,12 +876,8 @@ export class QuerySubscriptionManager {
 
   private _requiresFullReeval(cached: CachedQuery, change: Change): boolean {
     // A new row changes a list only when it passes the list's filter, which
-    // the insert probe asks before re-running the list. Re-running every open
-    // list of the type on each insert pinned a production API's CPU for a
-    // minute while one lab report filed 60 results. A page past the first
-    // still re-runs: a new row sorted ahead of it shifts the page, and the
-    // probe, which keeps the offset, would find nothing.
-    if (change.op === "insert") return cached.dependency.hasOffset;
+    // the insert probe asks first, whatever page the list shows.
+    if (change.op === "insert") return false;
     if (change.op !== "update") return true;
     if (cached.dependency.hasOffset || cached.dependency.hasOpaqueOrder) {
       return true;
@@ -1009,12 +1005,13 @@ export class QuerySubscriptionManager {
           if (inserts.length > 0 && (await this._insertsMatch(cached, inserts))) {
             await this._reeval(cached);
             didFullReeval = true;
-          }
-          for (const change of didFullReeval ? [] : root) {
-            if (change.op === "insert") continue;
-            if (await this._refreshRoot(cached, change.id)) {
-              didFullReeval = true;
-              break;
+          } else {
+            for (const change of root) {
+              if (change.op === "insert") continue;
+              if (await this._refreshRoot(cached, change.id)) {
+                didFullReeval = true;
+                break;
+              }
             }
           }
           if (!didFullReeval) {
@@ -1111,14 +1108,10 @@ export class QuerySubscriptionManager {
   private async _refreshRoot(cached: CachedQuery, id: string): Promise<boolean> {
     if (cached.subscribers.size === 0) return false;
     const generation = cached.generation;
-    const query = cached.query
-      .clone()
-      .where("id", id)
-      .clearLimit();
-    const adapter = this._queryAdapter(cached.query);
-    const model = adapter?.executeSubscriptionQuery
-      ? (await adapter.executeSubscriptionQuery(query.limit(1)))[0] ?? null
-      : await query.first();
+    const model = await this._firstRow(
+      cached,
+      cached.query.clone().where("id", id),
+    );
     if (!this._isCurrent(cached, generation)) return false;
 
     const previous = cached.result.get(id);
@@ -1140,27 +1133,33 @@ export class QuerySubscriptionManager {
   }
 
   /**
-   * Whether any new row passes the list's filter: one query for the whole
-   * burst, so a transaction that inserts a thousand rows asks once per open
-   * list, not once per row. Past MAX_INSERT_PROBE_IDS the list just re-runs.
+   * The first row of the list's own scoped query, narrowed to some ids, on
+   * any page: with its limit and offset dropped, it says whether a row passes
+   * the list's filter.
+   */
+  private async _firstRow(cached: CachedQuery, narrowed: QueryChain<any>) {
+    const query = narrowed.clearLimit().offset(0).limit(1);
+    const adapter = this._queryAdapter(cached.query);
+    return adapter?.executeSubscriptionQuery
+      ? ((await adapter.executeSubscriptionQuery(query))[0] ?? null)
+      : await query.first();
+  }
+
+  /**
+   * Whether any new row passes the list's filter, asked once for the rows
+   * that arrive together: a transaction inserting a thousand rows costs one
+   * query per open list, not one per row.
    */
   private async _insertsMatch(
     cached: CachedQuery,
     inserts: Change[],
   ): Promise<boolean> {
+    if (cached.subscribers.size === 0) return false;
     if (inserts.length > MAX_INSERT_PROBE_IDS) return true;
-    const query = cached.query
-      .clone()
-      .whereIn(
-        "id",
-        inserts.map((change) => change.id),
-      )
-      .clearLimit()
-      .limit(1);
-    const adapter = this._queryAdapter(cached.query);
-    return adapter?.executeSubscriptionQuery
-      ? (await adapter.executeSubscriptionQuery(query)).length > 0
-      : Boolean(await query.first());
+    const ids = inserts.map((change) => change.id);
+    return Boolean(
+      await this._firstRow(cached, cached.query.clone().whereIn("id", ids)),
+    );
   }
 
   /** Rehydrate only cached parents that point at the changed target row. */

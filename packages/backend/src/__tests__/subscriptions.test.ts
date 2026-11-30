@@ -117,6 +117,8 @@ function createTrackedQuerySource(
 ) {
   let currentResults = initialResults;
   let nextFirstError: Error | null = null;
+  // Rows that pass the query's filter without being on the page it shows.
+  let offPage: string[] = [];
   const calls = { find: 0, first: [] as Array<string | string[] | null> };
   const wrap = (item: Record<string, any>) => ({
     __data: item,
@@ -146,9 +148,11 @@ function createTrackedQuerySource(
           nextFirstError = null;
           throw error;
         }
-        const item = currentResults.find((row) =>
-          Array.isArray(id) ? id.includes(row.id) : row.id === id,
-        );
+        const ids = Array.isArray(id) ? id : [id];
+        const offPageId = ids.find((i) => i !== null && offPage.includes(i));
+        const item =
+          currentResults.find((row) => ids.includes(row.id)) ??
+          (offPageId ? { id: offPageId } : undefined);
         return item ? wrap(item) : null;
       },
       where: (field: string, value: unknown) =>
@@ -156,11 +160,15 @@ function createTrackedQuerySource(
       whereIn: (field: string, values: string[]) =>
         field === "id" ? makeChain(values) : chain,
       limit: () => chain,
+      offset: () => chain,
     };
     return chain;
   };
   return {
     calls,
+    passFilterOffPage(ids: string[]) {
+      offPage = ids;
+    },
     failNextFirst(error: Error) {
       nextFirstError = error;
     },
@@ -1086,7 +1094,7 @@ describe("QuerySubscriptionManager", () => {
       expect(emitted).toEqual([]);
     });
 
-    it("re-runs a page past the first for an inserted row", async () => {
+    it("re-runs a page past the first for an inserted row that passes its filter", async () => {
       const tracked = createTrackedQuerySource("project", [
         row("p3", { name: "C" }),
       ]);
@@ -1099,6 +1107,7 @@ describe("QuerySubscriptionManager", () => {
         ],
       });
       // A row sorted ahead of the page pushes another one onto it.
+      tracked.passFilterOffPage(["p0"]);
       tracked.setResults([row("p2", { name: "B" })]);
 
       manager.onModelChange("project", {
@@ -1109,11 +1118,34 @@ describe("QuerySubscriptionManager", () => {
       });
       await tick();
 
-      expect(tracked.calls).toEqual({ find: 2, first: [] });
+      expect(tracked.calls).toEqual({ find: 2, first: [["p0"]] });
       expect(emitted[0]!.data.ops).toEqual([
         { op: "add", id: "p2", data: { id: "p2", name: "B" } },
         { op: "remove", id: "p3" },
       ]);
+    });
+
+    it("re-runs nothing on a page past the first for a row outside its filter", async () => {
+      const tracked = createTrackedQuerySource("project", [row("p3")]);
+      await manager.subscribe({
+        socketId: "s1",
+        query: tracked.query,
+        steps: [
+          { method: "limit", args: [2] },
+          { method: "offset", args: [2] },
+        ],
+      });
+
+      manager.onModelChange("project", {
+        table: "projects",
+        op: "insert",
+        id: "p9",
+        changedFields: null,
+      });
+      await tick();
+
+      expect(tracked.calls).toEqual({ find: 1, first: [["p9"]] });
+      expect(emitted).toEqual([]);
     });
 
     it("re-runs the list for an inserted row the query matches", async () => {
