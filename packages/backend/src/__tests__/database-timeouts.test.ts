@@ -29,9 +29,9 @@ async function setting(db: Knex, name: string): Promise<string> {
   return rows[0][name];
 }
 
-it("gives a serving process 60 s a statement, a job process 5 min, and the schema step none", () => {
+it("gives a serving process 2 min a statement, a job process 5 min, and the schema step none", () => {
   expect(databaseTimeouts(false, {})).toEqual({
-    statementMs: 60_000,
+    statementMs: 120_000,
     idleInTransactionMs: 300_000,
   });
   expect(databaseTimeouts(true, {})).toEqual({
@@ -47,7 +47,7 @@ it("gives a serving process 60 s a statement, a job process 5 min, and the schem
 itPostgres("every session of a pool starts with its process's limits", async () => {
   const serving = pool(databaseTimeouts(false, {}));
   const jobs = pool(databaseTimeouts(true, {}));
-  expect(await setting(serving, "statement_timeout")).toBe("1min");
+  expect(await setting(serving, "statement_timeout")).toBe("2min");
   expect(await setting(serving, "idle_in_transaction_session_timeout")).toBe("5min");
   expect(await setting(jobs, "statement_timeout")).toBe("5min");
 });

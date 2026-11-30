@@ -247,9 +247,25 @@ describe("application lifecycle", () => {
     const app = createApp({ models: [] });
     await app.start({ port: 4000 });
     expect(poolsOpened()).toEqual([
-      ["postgres://unused/test", { min: 2, max: 7 }, 60_000],
-      ["postgres://replica.invalid/db", { min: 2, max: 7 }, 60_000],
+      ["postgres://unused/test", { min: 2, max: 7 }, 120_000],
+      ["postgres://replica.invalid/db", { min: 2, max: 7 }, 120_000],
     ]);
+    await app.stop();
+  });
+
+  it("a process that runs jobs gives its sessions the job limits", async () => {
+    vi.stubEnv("RUN_SERVER", "false");
+    vi.stubEnv("RUN_JOBS", "true");
+    vi.stubEnv("RUN_CRONS", "false");
+    const app = createApp({ models: [] });
+    await app.start();
+    const calls = mocks.knex.mock.calls as unknown as Array<
+      [{ connection: Record<string, unknown> }]
+    >;
+    expect(calls[0]?.[0].connection).toMatchObject({
+      statement_timeout: 300_000,
+      idle_in_transaction_session_timeout: 300_000,
+    });
     await app.stop();
   });
 

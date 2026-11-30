@@ -32,10 +32,13 @@ export interface DatabaseTimeouts {
 
 // Production is one database with no standby, so one runaway statement or
 // forgotten open transaction holds it for every clinic. Sized from 30 days of
-// production's slow-query lines: outside two event-loop stalls no request's
-// query passed 15 s, and no job's passed 55 s (analytics). Idle in
+// production's slow-query lines (to 30 Nov 2026): a request's query passed
+// 15 s only in one 19 s event-loop stall and the 27 Nov pile-up behind a
+// 266 s clinic-wide results read, and a job's passed 55 s nowhere (analytics,
+// growing). The API also runs that analytics pipeline when a clinic presses
+// Refresh, so a request gets twice the job's slowest statement. Idle in
 // transaction is what Neon ran every session with until the move to Aurora.
-const REQUEST_STATEMENT_MS = 60_000;
+const REQUEST_STATEMENT_MS = 2 * 60_000;
 const JOB_STATEMENT_MS = 5 * 60_000;
 const IDLE_IN_TRANSACTION_MS = 5 * 60_000;
 
