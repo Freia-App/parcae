@@ -341,6 +341,22 @@ function hydrate<T extends Model>(
   adapter: BackendAdapter,
   row: Record<string, any>,
 ): WithRefs<T> {
+  const data = rowData(modelClass, row);
+  // Static `hydrate` is declared on Model itself but not on the
+  // ModelConstructor interface (it's the constructor's job from the
+  // adapter's POV). Cast to `any` for this single invocation — every
+  // Model subclass inherits the static so the call is sound.
+  return (modelClass as any).hydrate(adapter, data) as WithRefs<T>;
+}
+
+/**
+ * A row's data as `hydrate` builds its model from: overflow unpacked,
+ * columns coerced to their types, timestamps set.
+ */
+function rowData(
+  modelClass: ModelConstructor<any>,
+  row: Record<string, any>,
+): Record<string, any> {
   const data = { ...row };
   const schema = modelClass.__schema as SchemaDefinition | undefined;
 
@@ -386,12 +402,22 @@ function hydrate<T extends Model>(
   // Ensure timestamps
   data.createdAt = data.createdAt ? new Date(data.createdAt) : new Date();
   data.updatedAt = data.updatedAt ? new Date(data.updatedAt) : new Date();
+  return data;
+}
 
-  // Static `hydrate` is declared on Model itself but not on the
-  // ModelConstructor interface (it's the constructor's job from the
-  // adapter's POV). Cast to `any` for this single invocation — every
-  // Model subclass inherits the static so the call is sound.
-  return (modelClass as any).hydrate(adapter, data) as WithRefs<T>;
+/**
+ * A server query's rows as the data its models would be built from, without
+ * the models. Building a model defines an accessor per field and copies the
+ * row twice, most of the cost of a read over tens of thousands of rows; a
+ * read-only pass that never saves or diffs a row does not need one. Ref
+ * columns hold their raw ids.
+ */
+export async function findRowData(
+  query: QueryChain<any>,
+): Promise<Record<string, any>[]> {
+  const modelClass = query.__modelClass as ModelConstructor<any>;
+  const rows = await query.exec();
+  return Array.isArray(rows) ? rows.map((row) => rowData(modelClass, row)) : [];
 }
 
 /**
