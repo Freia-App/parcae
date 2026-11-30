@@ -113,7 +113,11 @@ function createQuerySource(initialResults: Record<string, any>[] = []) {
 function createTrackedQuerySource(
   modelType: string,
   initialResults: Record<string, any>[],
-  options: { adapter?: any; sql?: string } = {},
+  options: {
+    adapter?: any;
+    sql?: string;
+    realtime?: { probeInserts?: boolean };
+  } = {},
 ) {
   let currentResults = initialResults;
   let nextFirstError: Error | null = null;
@@ -127,7 +131,7 @@ function createTrackedQuerySource(
   const makeChain = (id: string | string[] | null = null): any => {
     const chain: any = {
       __adapter: options.adapter,
-      __modelClass: { type: modelType },
+      __modelClass: { type: modelType, realtime: options.realtime },
       __modelType: modelType,
       clearLimit: () => chain,
       clone: () => makeChain(id),
@@ -178,6 +182,9 @@ function createTrackedQuerySource(
     },
   };
 }
+
+// A model whose read scope reads only the row, so inserts are probed.
+const PROBE_INSERTS = { realtime: { probeInserts: true } };
 
 // ─── Tests ───────────────────────────────────────────────────────────────────
 
@@ -1076,10 +1083,26 @@ describe("QuerySubscriptionManager", () => {
       });
     });
 
+    it("re-runs every open list for an insert on a model that has not opted in", async () => {
+      const tracked = createTrackedQuerySource("project", [row("p1")]);
+      await manager.subscribe({ socketId: "s1", query: tracked.query });
+
+      manager.onModelChange("project", {
+        table: "projects",
+        op: "insert",
+        id: "p9",
+        changedFields: null,
+      });
+      await tick();
+
+      // Its scope may read another table, which only the re-run re-applies.
+      expect(tracked.calls).toEqual({ find: 2, first: [] });
+    });
+
     it("re-runs nothing for an inserted row outside the query", async () => {
       const tracked = createTrackedQuerySource("project", [
         row("p1", { name: "A" }),
-      ]);
+      ], PROBE_INSERTS);
       await manager.subscribe({ socketId: "s1", query: tracked.query });
 
       manager.onModelChange("project", {
@@ -1097,7 +1120,7 @@ describe("QuerySubscriptionManager", () => {
     it("re-runs a page past the first for an inserted row that passes its filter", async () => {
       const tracked = createTrackedQuerySource("project", [
         row("p3", { name: "C" }),
-      ]);
+      ], PROBE_INSERTS);
       await manager.subscribe({
         socketId: "s1",
         query: tracked.query,
@@ -1126,7 +1149,7 @@ describe("QuerySubscriptionManager", () => {
     });
 
     it("re-runs nothing on a page past the first for a row outside its filter", async () => {
-      const tracked = createTrackedQuerySource("project", [row("p3")]);
+      const tracked = createTrackedQuerySource("project", [row("p3")], PROBE_INSERTS);
       await manager.subscribe({
         socketId: "s1",
         query: tracked.query,
@@ -1151,7 +1174,7 @@ describe("QuerySubscriptionManager", () => {
     it("re-runs the list for an inserted row the query matches", async () => {
       const tracked = createTrackedQuerySource("project", [
         row("p1", { name: "A" }),
-      ]);
+      ], PROBE_INSERTS);
       await manager.subscribe({ socketId: "s1", query: tracked.query });
       tracked.setResults([row("p1", { name: "A" }), row("p2", { name: "B" })]);
 
@@ -1606,7 +1629,7 @@ describe("QuerySubscriptionManager", () => {
         },
         { debounceMs: 30, maxWaitMs: 120 },
       );
-      const tracked = createTrackedQuerySource("project", [row("p1")]);
+      const tracked = createTrackedQuerySource("project", [row("p1")], PROBE_INSERTS);
       await fast.subscribe({ socketId: "s1", query: tracked.query });
 
       for (const id of ["p7", "p8", "p9", "p10"]) {
