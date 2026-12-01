@@ -49,17 +49,20 @@ const SCHEMA_LOCK_MS = 5_000;
 
 /**
  * The limits for this process's pools. A process that runs the schema step
- * gets only the lock wait: a migration's backfill or index build may take as
- * long as the table needs, and a migration's SET LOCAL lock_timeout still
- * wins. One that runs jobs gets the job limit even when it also serves.
+ * has no statement or idle limit: a migration's backfill or index build may
+ * take as long as the table needs. One that runs only the schema step and
+ * exits (SCHEMA_ONLY, a release's step) waits at most SCHEMA_LOCK_MS for a
+ * lock, unless a migration sets its own lock_timeout; one that goes on to
+ * serve gets no lock limit, which would stay on every row lock its requests
+ * and jobs wait on. One that runs jobs gets the job limit even when it also
+ * serves.
  */
 export function databaseTimeouts(
   runsJobs: boolean,
   env: NodeJS.ProcessEnv = process.env,
 ): DatabaseTimeouts {
-  if (env.ENSURE_SCHEMA === "true" || env.SCHEMA_ONLY === "true") {
-    return { lockMs: SCHEMA_LOCK_MS };
-  }
+  if (env.SCHEMA_ONLY === "true") return { lockMs: SCHEMA_LOCK_MS };
+  if (env.ENSURE_SCHEMA === "true") return {};
   return {
     statementMs: runsJobs ? JOB_STATEMENT_MS : REQUEST_STATEMENT_MS,
     idleInTransactionMs: IDLE_IN_TRANSACTION_MS,

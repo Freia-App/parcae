@@ -29,7 +29,7 @@ async function setting(db: Knex, name: string): Promise<string> {
   return rows[0][name];
 }
 
-it("gives a serving process 2 min a statement, a job process 5 min, and the schema step only a lock wait", () => {
+it("gives a serving process 2 min a statement, a job process 5 min, and a release's schema step only a lock wait", () => {
   expect(databaseTimeouts(false, {})).toEqual({
     statementMs: 120_000,
     idleInTransactionMs: 300_000,
@@ -38,9 +38,7 @@ it("gives a serving process 2 min a statement, a job process 5 min, and the sche
     statementMs: 300_000,
     idleInTransactionMs: 300_000,
   });
-  expect(databaseTimeouts(true, { ENSURE_SCHEMA: "true" })).toEqual({
-    lockMs: 5_000,
-  });
+  expect(databaseTimeouts(true, { ENSURE_SCHEMA: "true" })).toEqual({});
   expect(
     databaseTimeouts(false, { ENSURE_SCHEMA: "true", SCHEMA_ONLY: "true" }),
   ).toEqual({ lockMs: 5_000 });
@@ -71,7 +69,7 @@ itPostgres("cancels a statement past the limit and logs one line naming it", asy
 });
 
 itPostgres("leaves a migration's statement to run as long as it needs", async () => {
-  const db = pool(databaseTimeouts(true, { ENSURE_SCHEMA: "true" }));
+  const db = pool(databaseTimeouts(true, { ENSURE_SCHEMA: "true", SCHEMA_ONLY: "true" }));
   expect(await setting(db, "statement_timeout")).toBe("0");
   await db.transaction(async (trx) => {
     await trx.raw("select pg_sleep(1)");
@@ -107,7 +105,7 @@ itPostgres("a schema change behind a long read gives up past the lock limit, nam
 });
 
 itPostgres("a migration's own lock limit holds over the schema step's", async () => {
-  const schema = pool(databaseTimeouts(true, { ENSURE_SCHEMA: "true" }));
+  const schema = pool(databaseTimeouts(true, { ENSURE_SCHEMA: "true", SCHEMA_ONLY: "true" }));
   expect(await setting(schema, "lock_timeout")).toBe("5s");
   await schema.transaction(async (trx) => {
     await trx.raw("set local lock_timeout = '30s'");
