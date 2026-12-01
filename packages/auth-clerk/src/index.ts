@@ -110,6 +110,7 @@ export function clerk(config: ClerkConfig): AuthAdapter {
 
   let userModel: ModelConstructor | null = null;
   let adapter: BackendAdapter | null = null;
+  let db: AuthSetupContext["db"] | null = null;
   let hasTombstoneTable = false;
   const deletedUsers = new Set<string>();
   const userOperations = new Map<string, Promise<void>>();
@@ -219,7 +220,23 @@ export function clerk(config: ClerkConfig): AuthAdapter {
   async function ensureLocalUser(clerkUserId: string): Promise<any> {
     const localUserModel = userModel;
     const localAdapter = adapter;
-    if (!localUserModel || !localAdapter) return null;
+    const localDb = db;
+    if (!localUserModel || !localAdapter || !localDb) return null;
+
+    // Every request after the first sign-in lands here, so an existing
+    // account is read with no queue, transaction or lock. A deletion removes
+    // the row and writes the tombstone in one commit, so reading the
+    // tombstone after the row refuses any request that starts after it.
+    const existing = await localAdapter.findById(localUserModel, clerkUserId);
+    if (existing) {
+      if (
+        deletedUsers.has(clerkUserId) ||
+        await hasDeletionTombstone(localDb, clerkUserId)
+      ) {
+        return null;
+      }
+      return existing;
+    }
 
     return serializeUser(clerkUserId, async () => {
       if (deletedUsers.has(clerkUserId)) return null;
@@ -373,6 +390,7 @@ export function clerk(config: ClerkConfig): AuthAdapter {
     async setup(ctx: AuthSetupContext) {
       userModel = ctx.userModel;
       adapter = ctx.adapter;
+      db = ctx.db;
 
       // Set up webhook handler for user sync (if secret provided)
       if (config.webhookSecret) {

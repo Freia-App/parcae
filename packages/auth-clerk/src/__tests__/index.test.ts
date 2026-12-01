@@ -271,6 +271,68 @@ describe("clerk server adapter", () => {
     expect(ctx.adapter.save).toHaveBeenCalledTimes(1);
   });
 
+  it("checks an existing user's account without a transaction or lock", async () => {
+    const ctx = setupContext();
+    ctx.rows.set("user_1", { id: "user_1" });
+    const auth = clerk({ ...config, webhookSecret: "whsec_test" });
+    await auth.setup(ctx);
+
+    await expect(auth.resolveToken("token")).resolves.toEqual({
+      user: { id: "user_1" },
+    });
+    expect(ctx.adapter.runInTransaction).not.toHaveBeenCalled();
+    expect(mocks.getUser).not.toHaveBeenCalled();
+  });
+
+  it("refuses a user deleted in Clerk whose row another server still reads", async () => {
+    const ctx = setupContext();
+    ctx.rows.set("user_1", { id: "user_1" });
+    ctx.tombstones.set("user_1", new Date());
+    const auth = clerk({ ...config, webhookSecret: "whsec_test" });
+    await auth.setup(ctx);
+
+    await expect(auth.resolveToken("token")).resolves.toBeNull();
+  });
+
+  it("refuses an existing user whose deletion lands while their account is read", async () => {
+    const ctx = setupContext();
+    ctx.rows.set("user_1", { id: "user_1" });
+    const read = ctx.adapter.findById.bind(ctx.adapter);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    vi.mocked(ctx.adapter.findById).mockImplementationOnce(async (model, id) => {
+      const row = await read(model, id);
+      await held;
+      return row;
+    });
+    mocks.verifyWebhook.mockReturnValue({
+      type: "user.deleted",
+      data: { id: "user_1" },
+    });
+    const auth = clerk({ ...config, webhookSecret: "whsec_test" });
+    await auth.setup(ctx);
+
+    const request = auth.resolveToken("token");
+    await vi.waitFor(() => expect(ctx.adapter.findById).toHaveBeenCalled());
+    // The webhook has arrived and its transaction has not committed, so the
+    // row is still there and no tombstone has been written.
+    vi.mocked(ctx.adapter.runInTransaction).mockImplementationOnce(
+      () => new Promise<never>(() => {}),
+    );
+    void auth.routes?.handler({
+      rawBody: Buffer.from("{}"),
+      headers: {
+        "svix-id": "id",
+        "svix-timestamp": "time",
+        "svix-signature": "signature",
+      },
+    }, createResponse().res);
+    release();
+
+    await expect(request).resolves.toBeNull();
+    expect(ctx.tombstones.has("user_1")).toBe(false);
+  });
+
   it("verifies webhooks against req.rawBody", async () => {
     const rawBody = Buffer.from('{"type":"user.deleted"}');
     mocks.verifyWebhook.mockReturnValue({
