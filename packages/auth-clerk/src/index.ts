@@ -220,8 +220,7 @@ export function clerk(config: ClerkConfig): AuthAdapter {
   async function ensureLocalUser(clerkUserId: string): Promise<any> {
     const localUserModel = userModel;
     const localAdapter = adapter;
-    const localDb = db;
-    if (!localUserModel || !localAdapter || !localDb) return null;
+    if (!localUserModel || !localAdapter) return null;
 
     // Every request after the first sign-in lands here, so an existing
     // account is read with no queue, transaction or lock. A deletion removes
@@ -231,7 +230,7 @@ export function clerk(config: ClerkConfig): AuthAdapter {
     if (existing) {
       if (
         deletedUsers.has(clerkUserId) ||
-        await hasDeletionTombstone(localDb, clerkUserId)
+        await hasDeletionTombstone(db, clerkUserId)
       ) {
         return null;
       }

@@ -297,13 +297,12 @@ describe("clerk server adapter", () => {
   it("refuses an existing user whose deletion lands while their account is read", async () => {
     const ctx = setupContext();
     ctx.rows.set("user_1", { id: "user_1" });
-    const read = ctx.adapter.findById.bind(ctx.adapter);
     let release!: () => void;
     const held = new Promise<void>((resolve) => { release = resolve; });
-    vi.mocked(ctx.adapter.findById).mockImplementationOnce(async (model, id) => {
-      const row = await read(model, id);
+    vi.mocked(ctx.adapter.findById).mockImplementationOnce(async (_model, id) => {
+      const row = ctx.rows.get(id);
       await held;
-      return row;
+      return row as never;
     });
     mocks.verifyWebhook.mockReturnValue({
       type: "user.deleted",
@@ -313,7 +312,7 @@ describe("clerk server adapter", () => {
     await auth.setup(ctx);
 
     const request = auth.resolveToken("token");
-    await vi.waitFor(() => expect(ctx.adapter.findById).toHaveBeenCalled());
+    await vi.waitFor(() => expect(ctx.adapter.findById).toHaveBeenCalledTimes(1));
     // The webhook has arrived and its transaction has not committed, so the
     // row is still there and no tombstone has been written.
     vi.mocked(ctx.adapter.runInTransaction).mockImplementationOnce(

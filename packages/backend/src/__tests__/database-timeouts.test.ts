@@ -111,8 +111,7 @@ itPostgres("a migration's own lock limit holds over the schema step's", async ()
   expect(await setting(schema, "lock_timeout")).toBe("5s");
   await schema.transaction(async (trx) => {
     await trx.raw("set local lock_timeout = '30s'");
-    const { rows } = await trx.raw("show lock_timeout");
-    expect(rows[0].lock_timeout).toBe("30s");
+    expect(await setting(trx, "lock_timeout")).toBe("30s");
   });
 });
 
