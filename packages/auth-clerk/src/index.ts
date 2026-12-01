@@ -37,6 +37,7 @@ import {
   type BackendAdapter,
 } from "@parcae/backend";
 import type { ModelConstructor } from "@parcae/model";
+import pluralize from "pluralize";
 import { Webhook } from "svix";
 
 const CLERK_TOMBSTONE_TABLE = "parcae_clerk_user_tombstone";
@@ -220,18 +221,23 @@ export function clerk(config: ClerkConfig): AuthAdapter {
   async function ensureLocalUser(clerkUserId: string): Promise<any> {
     const localUserModel = userModel;
     const localAdapter = adapter;
-    if (!localUserModel || !localAdapter) return null;
+    const localDb = db;
+    if (!localUserModel || !localAdapter || !localDb) return null;
 
     // Every request after the first sign-in lands here, so an existing
-    // account is read with no queue, transaction or lock. A deletion removes
-    // the row and writes the tombstone in one commit, so reading the
-    // tombstone after the row refuses any request that starts after it; the
-    // deleted set is read last, so a deletion this server receives during
-    // either read refuses it too.
-    const existing = await localAdapter.findById(localUserModel, clerkUserId);
+    // account is read with no queue, transaction or lock. Both reads go to
+    // the primary, as the lock path's did: a replica's copy would admit a
+    // user removed within its lag. A deletion removes the row and writes the
+    // tombstone in one commit, so reading the tombstone after the row
+    // refuses any request that starts after it; the deleted set is read
+    // last, so a deletion this server receives during either read refuses
+    // it too.
+    const existing = await localDb(pluralize(localUserModel.type))
+      .where("id", clerkUserId)
+      .first("id");
     if (existing) {
       if (
-        await hasDeletionTombstone(db, clerkUserId) ||
+        await hasDeletionTombstone(localDb, clerkUserId) ||
         deletedUsers.has(clerkUserId)
       ) {
         return null;

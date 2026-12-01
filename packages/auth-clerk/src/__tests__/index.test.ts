@@ -440,7 +440,7 @@ function setupContext() {
   // deletion between the read and its answer.
   const tombstoneReads = { count: 0, held: null as Promise<void> | null };
   const db = Object.assign(
-    () => {
+    (table: string) => {
       let userId = "";
       return {
         where(_field: string, value: string) {
@@ -448,6 +448,9 @@ function setupContext() {
           return this;
         },
         async first() {
+          if (table === "users") {
+            return rows.has(userId) ? { id: userId } : undefined;
+          }
           tombstoneReads.count++;
           const deletedAt = tombstones.get(userId);
           await tombstoneReads.held;

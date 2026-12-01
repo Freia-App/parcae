@@ -1,5 +1,5 @@
 import { createRequire } from "node:module";
-import { type AuthSetupContext, BackendAdapter } from "@parcae/backend";
+import { type AuthSetupContext, BackendAdapter, log } from "@parcae/backend";
 import { Model } from "@parcae/model";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -93,5 +93,41 @@ User.__schema = { name: "string", email: "string", image: "string" };
       name: "Ada Lovelace",
       email: "ada@example.com",
     });
+  });
+
+  it("refuses a user removed on the primary while a replica still has their row", async () => {
+    mocks.verifyToken.mockResolvedValue({ sub: "user_gone" });
+    mocks.getUser.mockRejectedValue(Object.assign(new Error("Not Found"), { status: 404 }));
+    const replicaSchema = `${schema}_replica`;
+    await admin.raw("CREATE SCHEMA ??", [replicaSchema]);
+    const replica = knexFactory({
+      client: "pg",
+      connection: url,
+      searchPath: [replicaSchema],
+      pool: { min: 0, max: 1 },
+    });
+    // The failed provision is logged on purpose; keep it off stderr.
+    const quiet = vi.spyOn(log, "error").mockImplementation(() => {});
+    try {
+      // biome-ignore lint/suspicious/noExplicitAny: knex table builder
+      await replica.schema.createTable("users", (table: any) => {
+        table.string("id").primary();
+      });
+      await replica("users").insert({ id: "user_gone" });
+
+      const auth = clerk({ secretKey: "sk_test", publishableKey: "pk_test" });
+      await auth.setup({
+        userModel: User,
+        adapter: new BackendAdapter({ read: replica, write: db }),
+        config: {},
+        db,
+      } as unknown as AuthSetupContext);
+
+      await expect(auth.resolveToken("token")).resolves.toBeNull();
+    } finally {
+      quiet.mockRestore();
+      await replica.destroy();
+      await admin.raw("DROP SCHEMA ?? CASCADE", [replicaSchema]);
+    }
   });
 });
