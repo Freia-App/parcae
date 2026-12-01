@@ -1,5 +1,7 @@
+import { Model } from "@parcae/model";
 import knexFactory, { type Knex } from "knex";
 import { afterEach, beforeEach, expect, it } from "vitest";
+import { BackendAdapter } from "../adapters/model";
 import { databaseConfig, databaseTimeouts } from "../database";
 import { captureLogs } from "../log";
 import { observeQueries } from "../query-timing";
@@ -111,6 +113,53 @@ itPostgres("a migration's own lock limit holds over the schema step's", async ()
     await trx.raw("set local lock_timeout = '30s'");
     expect(await setting(trx, "lock_timeout")).toBe("30s");
   });
+});
+
+itPostgres("a schema run behind a held write skips search indexes that exist and fails on a new one", async () => {
+  class Before extends Model {
+    static type = "lockprobe" as const;
+    static searchFields = ["title"];
+    title = "";
+    body = "";
+  }
+  Before.__schema = { title: "string", body: "string" };
+  class After extends Model {
+    static type = "lockprobe" as const;
+    static searchFields = ["title", "body"];
+    title = "";
+    body = "";
+  }
+  After.__schema = { title: "string", body: "string" };
+
+  const schemaName = `lock_idx_${Date.now().toString(36)}`;
+  const holder = pool({});
+  await holder.raw("create schema ??", [schemaName]);
+  const scoped = (timeouts: Parameters<typeof databaseConfig>[2]) => {
+    const db = knexFactory({ ...databaseConfig(url, 2, timeouts), searchPath: [schemaName] });
+    pools.push(db);
+    return db;
+  };
+  const owner = scoped({});
+  const schema = scoped({ lockMs: 300 });
+  await new BackendAdapter({ read: owner, write: owner }).ensureTable(Before);
+  const writing = await owner.transaction();
+  try {
+    await writing("lockprobes").insert({ id: "held", title: "t", body: "b" });
+    const sent: string[] = [];
+    schema.on("query", (query: { sql: string }) => sent.push(query.sql));
+    const adapter = new BackendAdapter({ read: schema, write: schema });
+
+    await adapter.ensureTable(Before);
+    expect(sent.filter((sql) => sql.includes("CREATE INDEX"))).toEqual([]);
+
+    await expect(adapter.ensureTable(After)).rejects.toMatchObject({
+      code: "55P03",
+      message: expect.stringContaining('"lockprobes"'),
+    });
+  } finally {
+    await writing.rollback();
+    await holder.raw("drop schema ?? cascade", [schemaName]);
+  }
 });
 
 itPostgres("logs a transaction left idle past the limit when the server ends it", async () => {
