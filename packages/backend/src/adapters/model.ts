@@ -129,7 +129,9 @@ const SYSTEM_DATA_KEYS = new Set([
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
-function tableName(modelClass: ModelConstructor): string {
+const LOCK_NOT_AVAILABLE = "55P03";
+
+export function tableName(modelClass: ModelConstructor): string {
   return pluralize(modelClass.type);
 }
 
@@ -2591,7 +2593,7 @@ export class BackendAdapter implements ModelAdapter {
     } else {
       try {
         const result = await kx.raw(
-          "SELECT * FROM pg_indexes WHERE tablename = ?",
+          "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND tablename = ?",
           [table],
         );
         existingIndexes = result.rows.map((r: any) => r.indexname);
@@ -2713,7 +2715,7 @@ export class BackendAdapter implements ModelAdapter {
       | string[]
       | undefined;
     if (searchFields?.length) {
-      await this._ensureSearchSchema(table, searchFields, kx);
+      await this._ensureSearchSchema(table, searchFields, kx, existingIndexes);
     }
   }
 
@@ -2725,8 +2727,23 @@ export class BackendAdapter implements ModelAdapter {
     table: string,
     fields: string[],
     kx: any = this.write,
+    existingIndexes: string[],
   ): Promise<void> {
     await this._ensureSearchExtensions();
+
+    // CREATE INDEX IF NOT EXISTS waits for the table's lock even when the
+    // index is there, holding the table's writes behind it, so an index
+    // already listed is not asked for again. A new one that cannot get its
+    // table fails the schema step like any other change; other errors (a
+    // missing extension) stay best-effort.
+    const ensureIndex = async (name: string, sql: string, bindings: string[]) => {
+      if (existingIndexes.includes(name)) return;
+      try {
+        await kx.raw(sql, bindings);
+      } catch (err) {
+        if ((err as { code?: string }).code === LOCK_NOT_AVAILABLE) throw err;
+      }
+    };
 
     // Weights by field order: A (highest), B, C, D
     const weights = ["A", "B", "C", "D"];
@@ -2752,26 +2769,27 @@ export class BackendAdapter implements ModelAdapter {
 
     // GIN index on _search
     const searchIdxName = `${table}__search_gin`;
-    try {
-      await kx.raw(
-        `
+    await ensureIndex(
+      searchIdxName,
+      `
         CREATE INDEX IF NOT EXISTS ?? ON ?? USING gin(_search)
       `,
-        [searchIdxName, table],
-      );
-    } catch {}
+      [searchIdxName, table],
+    );
 
-    // 2. Per-field trigram GIN indexes
+    // 2. Per-field trigram GIN indexes. A field that carries its own quotes
+    // is spelled for the tsvector above; quoted again it names no column,
+    // so its index could never be built and asking only takes the lock.
     for (const field of fields) {
+      if (field.includes('"')) continue;
       const trgmIdxName = `${table}_${field}_trgm`;
-      try {
-        await kx.raw(
-          `
+      await ensureIndex(
+        trgmIdxName,
+        `
           CREATE INDEX IF NOT EXISTS ?? ON ?? USING gin(?? gin_trgm_ops)
         `,
-          [trgmIdxName, table, field],
-        );
-      } catch {}
+        [trgmIdxName, table, field],
+      );
     }
 
     // 3. AlloyDB: vector embedding column + ScaNN index
@@ -2789,15 +2807,14 @@ export class BackendAdapter implements ModelAdapter {
       }
 
       const embIdxName = `${table}__embedding_scann`;
-      try {
-        await kx.raw(
-          `
+      await ensureIndex(
+        embIdxName,
+        `
           CREATE INDEX IF NOT EXISTS ?? ON ?? USING scann (_embedding cosine)
           WITH (num_leaves = 1000, quantizer = 'SQ8')
         `,
-          [embIdxName, table],
-        );
-      } catch {}
+        [embIdxName, table],
+      );
     }
 
     if (this.engine === "alloydb") {

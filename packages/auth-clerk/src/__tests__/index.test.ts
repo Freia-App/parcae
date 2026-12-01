@@ -271,6 +271,62 @@ describe("clerk server adapter", () => {
     expect(ctx.adapter.save).toHaveBeenCalledTimes(1);
   });
 
+  it("checks an existing user's account without a transaction or lock", async () => {
+    const ctx = setupContext();
+    ctx.rows.set("user_1", { id: "user_1" });
+    const auth = clerk({ ...config, webhookSecret: "whsec_test" });
+    await auth.setup(ctx);
+
+    await expect(auth.resolveToken("token")).resolves.toEqual({
+      user: { id: "user_1" },
+    });
+    expect(ctx.adapter.runInTransaction).not.toHaveBeenCalled();
+    expect(mocks.getUser).not.toHaveBeenCalled();
+  });
+
+  it("refuses a user whose deletion tombstone is there while their row still is", async () => {
+    const ctx = setupContext();
+    ctx.rows.set("user_1", { id: "user_1" });
+    ctx.tombstones.set("user_1", new Date());
+    const auth = clerk({ ...config, webhookSecret: "whsec_test" });
+    await auth.setup(ctx);
+
+    await expect(auth.resolveToken("token")).resolves.toBeNull();
+  });
+
+  it("refuses an existing user whose deletion lands while their account is read", async () => {
+    const ctx = setupContext();
+    ctx.rows.set("user_1", { id: "user_1" });
+    let release!: () => void;
+    ctx.tombstoneReads.held = new Promise((resolve) => { release = resolve; });
+    mocks.verifyWebhook.mockReturnValue({
+      type: "user.deleted",
+      data: { id: "user_1" },
+    });
+    const auth = clerk({ ...config, webhookSecret: "whsec_test" });
+    await auth.setup(ctx);
+
+    const request = auth.resolveToken("token");
+    await vi.waitFor(() => expect(ctx.tombstoneReads.count).toBe(1));
+    // The webhook has arrived and its transaction has not committed, so the
+    // row is still there and no tombstone has been written.
+    vi.mocked(ctx.adapter.runInTransaction).mockImplementationOnce(
+      () => new Promise<never>(() => {}),
+    );
+    void auth.routes?.handler({
+      rawBody: Buffer.from("{}"),
+      headers: {
+        "svix-id": "id",
+        "svix-timestamp": "time",
+        "svix-signature": "signature",
+      },
+    }, createResponse().res);
+    release();
+
+    await expect(request).resolves.toBeNull();
+    expect(ctx.tombstones.has("user_1")).toBe(false);
+  });
+
   it("verifies webhooks against req.rawBody", async () => {
     const rawBody = Buffer.from('{"type":"user.deleted"}');
     mocks.verifyWebhook.mockReturnValue({
@@ -380,8 +436,11 @@ describe("clerk server adapter", () => {
 function setupContext() {
   const rows = new Map<string, Record<string, any>>();
   const tombstones = new Map<string, Date>();
+  // A test can hold a tombstone read after it has looked, to land a
+  // deletion between the read and its answer.
+  const tombstoneReads = { count: 0, held: null as Promise<void> | null };
   const db = Object.assign(
-    () => {
+    (table: string) => {
       let userId = "";
       return {
         where(_field: string, value: string) {
@@ -389,7 +448,12 @@ function setupContext() {
           return this;
         },
         async first() {
+          if (table === "users") {
+            return rows.has(userId) ? { id: userId } : undefined;
+          }
+          tombstoneReads.count++;
           const deletedAt = tombstones.get(userId);
+          await tombstoneReads.held;
           return deletedAt ? { userId, deletedAt } : undefined;
         },
         insert(row: { userId: string; deletedAt: Date }) {
@@ -433,9 +497,11 @@ function setupContext() {
     db,
     rows,
     tombstones,
+    tombstoneReads,
   } as unknown as AuthSetupContext & {
     rows: typeof rows;
     tombstones: typeof tombstones;
+    tombstoneReads: typeof tombstoneReads;
   };
 }
 

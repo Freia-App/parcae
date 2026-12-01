@@ -113,7 +113,10 @@ export async function ensureChangeTriggers(opts: {
 
   await opts.knex.raw(triggerFunctionSql());
 
-  for (const table of opts.tables) {
+  // CREATE OR REPLACE TRIGGER waits for a lock behind every open write on its
+  // table and holds that table's writes behind it, so a release creates only
+  // the triggers that are missing.
+  for (const table of await tablesMissingTriggers(opts.knex, opts.tables)) {
     await opts.knex.raw(createTriggerSql(table));
   }
 }
@@ -124,7 +127,20 @@ export async function verifyChangeTriggers(opts: {
   tables: string[];
 }): Promise<void> {
   if (opts.tables.length === 0) return;
-  const response = await opts.knex.raw(
+  const missing = await tablesMissingTriggers(opts.knex, opts.tables);
+  if (missing.length > 0) {
+    throw new Error(
+      `changeTriggers: missing realtime triggers for ${missing.join(", ")}; run schema migrations with ENSURE_SCHEMA=true`,
+    );
+  }
+}
+
+/** The tables whose trigger is absent, disabled or not the current function. */
+async function tablesMissingTriggers(
+  knex: any,
+  tables: string[],
+): Promise<string[]> {
+  const response = await knex.raw(
     `SELECT c.relname AS "tableName",
             n.nspname AS "tableSchema",
             t.tgname AS "triggerName",
@@ -142,7 +158,7 @@ export async function verifyChangeTriggers(opts: {
       WHERE n.nspname = current_schema()
         AND NOT t.tgisinternal
         AND c.relname = ANY(?)`,
-    [opts.tables],
+    [tables],
   );
   const installed = new Set(
     (response?.rows ?? response ?? [])
@@ -164,12 +180,7 @@ export async function verifyChangeTriggers(opts: {
           `${row.tableName}\0${row.triggerName}`,
       ),
   );
-  const missing = opts.tables.filter(
+  return tables.filter(
     (table) => !installed.has(`${table}\0${triggerName(table)}`),
   );
-  if (missing.length > 0) {
-    throw new Error(
-      `changeTriggers: missing realtime triggers for ${missing.join(", ")}; run schema migrations with ENSURE_SCHEMA=true`,
-    );
-  }
 }

@@ -28,6 +28,7 @@ export function databasePoolMax(env: NodeJS.ProcessEnv = process.env): number {
 export interface DatabaseTimeouts {
   statementMs?: number;
   idleInTransactionMs?: number;
+  lockMs?: number;
 }
 
 // Production is one database with no standby, so one runaway statement or
@@ -41,17 +42,27 @@ export interface DatabaseTimeouts {
 const REQUEST_STATEMENT_MS = 2 * 60_000;
 const JOB_STATEMENT_MS = 5 * 60_000;
 const IDLE_IN_TRANSACTION_MS = 5 * 60_000;
+// A table change queues behind every open transaction on its table, and every
+// query on that table then queues behind the change. Past this wait the
+// change fails, naming its statement, and the schema step is run again.
+const SCHEMA_LOCK_MS = 5_000;
 
 /**
  * The limits for this process's pools. A process that runs the schema step
- * gets none: a migration's backfill or index build may take as long as the
- * table needs. One that runs jobs gets the job limit even when it also serves.
+ * has no statement or idle limit: a migration's backfill or index build may
+ * take as long as the table needs. One that runs only the schema step and
+ * exits (SCHEMA_ONLY, a release's step) waits at most SCHEMA_LOCK_MS for a
+ * lock, unless a migration sets its own lock_timeout; one that goes on to
+ * serve gets no lock limit, which would stay on every row lock its requests
+ * and jobs wait on. One that runs jobs gets the job limit even when it also
+ * serves.
  */
 export function databaseTimeouts(
   runsJobs: boolean,
   env: NodeJS.ProcessEnv = process.env,
 ): DatabaseTimeouts {
-  if (env.ENSURE_SCHEMA === "true" || env.SCHEMA_ONLY === "true") return {};
+  if (env.SCHEMA_ONLY === "true") return { lockMs: SCHEMA_LOCK_MS };
+  if (env.ENSURE_SCHEMA === "true") return {};
   return {
     statementMs: runsJobs ? JOB_STATEMENT_MS : REQUEST_STATEMENT_MS,
     idleInTransactionMs: IDLE_IN_TRANSACTION_MS,
@@ -73,14 +84,17 @@ export function databaseConfig(
   poolMax: number,
   timeouts: DatabaseTimeouts = {},
 ): Knex.Config {
+  // pg sends a limit only when it is set. Knex's type leaves out
+  // lock_timeout, which pg sends the same way.
+  const connection: Knex.PgConnectionConfig & { lock_timeout?: number } = {
+    connectionString: url,
+    statement_timeout: timeouts.statementMs,
+    idle_in_transaction_session_timeout: timeouts.idleInTransactionMs,
+    lock_timeout: timeouts.lockMs,
+  };
   return {
     client: "pg",
-    // pg sends a limit only when it is set.
-    connection: {
-      connectionString: url,
-      statement_timeout: timeouts.statementMs,
-      idle_in_transaction_session_timeout: timeouts.idleInTransactionMs,
-    },
+    connection,
     pool: {
       min: 2,
       max: poolMax,

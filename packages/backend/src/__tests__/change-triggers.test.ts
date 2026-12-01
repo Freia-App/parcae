@@ -1,11 +1,12 @@
 /**
  * Unit tests for the LISTEN/NOTIFY trigger DDL helpers.
  *
- * These don't touch Postgres — they validate the SQL templates. Real trigger
- * correctness is covered by the integration suite when Postgres is available.
+ * Most don't touch Postgres: they validate the SQL templates. Real trigger
+ * correctness is covered by the integration suite when Postgres is available,
+ * and the second-run case below runs against it.
  */
 
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   TRIGGER_FUNCTION_NAME,
@@ -16,6 +17,11 @@ import {
   triggerName,
   verifyChangeTriggers,
 } from "../services/change-triggers";
+import {
+  createPostgresTestDatabase,
+  describePostgres,
+  type PostgresTestDatabase,
+} from "./postgres-test";
 
 describe("triggerFunctionSql", () => {
   it("creates the parcae_change_notify function with changed fields", () => {
@@ -88,14 +94,15 @@ describe("ensureChangeTriggers", () => {
       knex,
       tables: ["posts", "users"],
     });
-    expect(knex._calls).toHaveLength(3);
+    expect(knex._calls).toHaveLength(4);
     expect(knex._calls[0]!.sql).toContain(
       `CREATE OR REPLACE FUNCTION ${TRIGGER_FUNCTION_NAME}`,
     );
-    expect(knex._calls[1]!.sql).toContain(
+    expect(knex._calls[1]!.sql).toContain("FROM pg_trigger");
+    expect(knex._calls[2]!.sql).toContain(
       "CREATE OR REPLACE TRIGGER parcae_change_posts",
     );
-    expect(knex._calls[2]!.sql).toContain(
+    expect(knex._calls[3]!.sql).toContain(
       "CREATE OR REPLACE TRIGGER parcae_change_users",
     );
   });
@@ -130,7 +137,7 @@ describe("ensureChangeTriggers", () => {
       knex,
       tables: ["chat-messages", "chat_messages"],
     });
-    expect(knex.raw).toHaveBeenCalledTimes(3);
+    expect(knex.raw).toHaveBeenCalledTimes(4);
   });
 
   it("fails if a table trigger cannot be installed", async () => {
@@ -149,7 +156,44 @@ describe("ensureChangeTriggers", () => {
       ensureChangeTriggers({ knex, tables: ["posts", "users"] }),
     ).rejects.toThrow("syntax error");
     const calls = (knex.raw as any).mock.calls as any[];
-    expect(calls).toHaveLength(2);
+    expect(calls).toHaveLength(3);
+  });
+});
+
+describePostgres("ensureChangeTriggers on Postgres", () => {
+  let pg: PostgresTestDatabase;
+  afterEach(async () => {
+    await pg?.close();
+  });
+
+  it("a second schema run issues no trigger DDL, so a write held open on the table does not stop it", async () => {
+    pg = await createPostgresTestDatabase();
+    await pg.db.schema.createTable("posts", (t) => {
+      t.string("id").primary();
+    });
+    await ensureChangeTriggers({ knex: pg.db, tables: ["posts"] });
+
+    const writing = await pg.db.transaction();
+    await writing("posts").insert({ id: "held" });
+    const sent: string[] = [];
+    const record = (query: { sql: string }) => sent.push(query.sql);
+    pg.db.on("query", record);
+    try {
+      await pg.db.transaction(async (trx) => {
+        await trx.raw("set local lock_timeout = '300ms'");
+        await ensureChangeTriggers({ knex: trx, tables: ["posts"] });
+      });
+    } finally {
+      pg.db.off("query", record);
+      await writing.rollback();
+    }
+    expect(sent.some((sql) => sql.includes("FROM pg_trigger"))).toBe(true);
+    expect(
+      sent.filter((sql) => sql.includes("CREATE OR REPLACE TRIGGER")),
+    ).toEqual([]);
+    await expect(
+      verifyChangeTriggers({ knex: pg.db, tables: ["posts"] }),
+    ).resolves.toBeUndefined();
   });
 });
 

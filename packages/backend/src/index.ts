@@ -30,7 +30,7 @@ export { createServer_ } from "./server";
 export type { TrustedOriginCheck } from "./server";
 
 // Adapters
-export { BackendAdapter } from "./adapters/model";
+export { BackendAdapter, tableName } from "./adapters/model";
 export type { BackendServices } from "./adapters/model";
 export { registerModelRoutes } from "./adapters/routes";
 
