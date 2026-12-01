@@ -2593,7 +2593,7 @@ export class BackendAdapter implements ModelAdapter {
     } else {
       try {
         const result = await kx.raw(
-          "SELECT * FROM pg_indexes WHERE tablename = ?",
+          "SELECT * FROM pg_indexes WHERE schemaname = current_schema() AND tablename = ?",
           [table],
         );
         existingIndexes = result.rows.map((r: any) => r.indexname);
@@ -2777,8 +2777,11 @@ export class BackendAdapter implements ModelAdapter {
       [searchIdxName, table],
     );
 
-    // 2. Per-field trigram GIN indexes
+    // 2. Per-field trigram GIN indexes. A field that carries its own quotes
+    // is spelled for the tsvector above; quoted again it names no column,
+    // so its index could never be built and asking only takes the lock.
     for (const field of fields) {
+      if (field.includes('"')) continue;
       const trgmIdxName = `${table}_${field}_trgm`;
       await ensureIndex(
         trgmIdxName,

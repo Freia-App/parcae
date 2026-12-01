@@ -115,32 +115,43 @@ itPostgres("a migration's own lock limit holds over the schema step's", async ()
   });
 });
 
-itPostgres("a schema run behind a held write skips search indexes that exist and fails on a new one", async () => {
-  class Before extends Model {
-    static type = "lockprobe" as const;
-    static searchFields = ["title"];
-    title = "";
-    body = "";
-  }
-  Before.__schema = { title: "string", body: "string" };
-  class After extends Model {
-    static type = "lockprobe" as const;
-    static searchFields = ["title", "body"];
-    title = "";
-    body = "";
-  }
-  After.__schema = { title: "string", body: "string" };
+// A table with search indexes, as a release re-ensures it. A field spelled
+// with its own quotes reaches only the tsvector.
+class Before extends Model {
+  static type = "lockprobe" as const;
+  static searchFields = ["title", '"body"'];
+  title = "";
+  body = "";
+}
+Before.__schema = { title: "string", body: "string" };
+class After extends Model {
+  static type = "lockprobe" as const;
+  static searchFields = ["title", '"body"', "body"];
+  title = "";
+  body = "";
+}
+After.__schema = { title: "string", body: "string" };
 
+// pg_trgm lives in public, so dropping a test schema cannot take it along.
+async function inSchema(
+  name: string,
+  timeouts: Parameters<typeof databaseConfig>[2],
+): Promise<Knex> {
+  const db = knexFactory({
+    ...databaseConfig(url, 2, timeouts),
+    searchPath: [name, "public"],
+  });
+  pools.push(db);
+  await db.raw("create extension if not exists pg_trgm schema public");
+  return db;
+}
+
+itPostgres("a schema run behind a held write skips search indexes that exist and fails on a new one", async () => {
   const schemaName = `lock_idx_${Date.now().toString(36)}`;
   const holder = pool({});
   await holder.raw("create schema ??", [schemaName]);
-  const scoped = (timeouts: Parameters<typeof databaseConfig>[2]) => {
-    const db = knexFactory({ ...databaseConfig(url, 2, timeouts), searchPath: [schemaName] });
-    pools.push(db);
-    return db;
-  };
-  const owner = scoped({});
-  const schema = scoped({ lockMs: 300 });
+  const owner = await inSchema(schemaName, {});
+  const schema = await inSchema(schemaName, { lockMs: 300 });
   await new BackendAdapter({ read: owner, write: owner }).ensureTable(Before);
   const writing = await owner.transaction();
   try {
@@ -159,6 +170,31 @@ itPostgres("a schema run behind a held write skips search indexes that exist and
   } finally {
     await writing.rollback();
     await holder.raw("drop schema ?? cascade", [schemaName]);
+  }
+});
+
+itPostgres("a schema run builds the search indexes its own schema lacks when another schema has them", async () => {
+  const stamp = Date.now().toString(36);
+  const [first, second] = [`lock_idx_a_${stamp}`, `lock_idx_b_${stamp}`];
+  const schemas = [first, second];
+  const holder = pool({});
+  try {
+    for (const name of schemas) {
+      await holder.raw("create schema ??", [name]);
+      const db = await inSchema(name, {});
+      await new BackendAdapter({ read: db, write: db }).ensureTable(Before);
+    }
+    const { rows } = await holder.raw(
+      "select indexname from pg_indexes where schemaname = ? and indexname like '%\\_trgm' order by 1",
+      [second],
+    );
+    expect(rows.map((row: { indexname: string }) => row.indexname)).toEqual([
+      "lockprobes_title_trgm",
+    ]);
+  } finally {
+    for (const name of schemas) {
+      await holder.raw("drop schema if exists ?? cascade", [name]);
+    }
   }
 });
 
