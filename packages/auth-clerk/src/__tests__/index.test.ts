@@ -298,12 +298,7 @@ describe("clerk server adapter", () => {
     const ctx = setupContext();
     ctx.rows.set("user_1", { id: "user_1" });
     let release!: () => void;
-    const held = new Promise<void>((resolve) => { release = resolve; });
-    vi.mocked(ctx.adapter.findById).mockImplementationOnce(async (_model, id) => {
-      const row = ctx.rows.get(id);
-      await held;
-      return row as never;
-    });
+    ctx.tombstoneReads.held = new Promise((resolve) => { release = resolve; });
     mocks.verifyWebhook.mockReturnValue({
       type: "user.deleted",
       data: { id: "user_1" },
@@ -312,7 +307,7 @@ describe("clerk server adapter", () => {
     await auth.setup(ctx);
 
     const request = auth.resolveToken("token");
-    await vi.waitFor(() => expect(ctx.adapter.findById).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(ctx.tombstoneReads.count).toBe(1));
     // The webhook has arrived and its transaction has not committed, so the
     // row is still there and no tombstone has been written.
     vi.mocked(ctx.adapter.runInTransaction).mockImplementationOnce(
@@ -441,6 +436,9 @@ describe("clerk server adapter", () => {
 function setupContext() {
   const rows = new Map<string, Record<string, any>>();
   const tombstones = new Map<string, Date>();
+  // A test can hold a tombstone read after it has looked, to land a
+  // deletion between the read and its answer.
+  const tombstoneReads = { count: 0, held: null as Promise<void> | null };
   const db = Object.assign(
     () => {
       let userId = "";
@@ -450,7 +448,9 @@ function setupContext() {
           return this;
         },
         async first() {
+          tombstoneReads.count++;
           const deletedAt = tombstones.get(userId);
+          await tombstoneReads.held;
           return deletedAt ? { userId, deletedAt } : undefined;
         },
         insert(row: { userId: string; deletedAt: Date }) {
@@ -494,9 +494,11 @@ function setupContext() {
     db,
     rows,
     tombstones,
+    tombstoneReads,
   } as unknown as AuthSetupContext & {
     rows: typeof rows;
     tombstones: typeof tombstones;
+    tombstoneReads: typeof tombstoneReads;
   };
 }
 

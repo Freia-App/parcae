@@ -225,12 +225,14 @@ export function clerk(config: ClerkConfig): AuthAdapter {
     // Every request after the first sign-in lands here, so an existing
     // account is read with no queue, transaction or lock. A deletion removes
     // the row and writes the tombstone in one commit, so reading the
-    // tombstone after the row refuses any request that starts after it.
+    // tombstone after the row refuses any request that starts after it; the
+    // deleted set is read last, so a deletion this server receives during
+    // either read refuses it too.
     const existing = await localAdapter.findById(localUserModel, clerkUserId);
     if (existing) {
       if (
-        deletedUsers.has(clerkUserId) ||
-        await hasDeletionTombstone(db, clerkUserId)
+        await hasDeletionTombstone(db, clerkUserId) ||
+        deletedUsers.has(clerkUserId)
       ) {
         return null;
       }
