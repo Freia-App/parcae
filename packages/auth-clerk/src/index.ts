@@ -30,6 +30,7 @@ import { createClerkClient, verifyToken } from "@clerk/backend";
 import {
   log,
   refuseToken,
+  tableName,
   unverifiedTokenClaims,
   type AuthAdapter,
   type AuthSession,
@@ -37,7 +38,6 @@ import {
   type BackendAdapter,
 } from "@parcae/backend";
 import type { ModelConstructor } from "@parcae/model";
-import pluralize from "pluralize";
 import { Webhook } from "svix";
 
 const CLERK_TOMBSTONE_TABLE = "parcae_clerk_user_tombstone";
@@ -232,7 +232,7 @@ export function clerk(config: ClerkConfig): AuthAdapter {
     // refuses any request that starts after it; the deleted set is read
     // last, so a deletion this server receives during either read refuses
     // it too.
-    const existing = await localDb(pluralize(localUserModel.type))
+    const existing = await localDb(tableName(localUserModel))
       .where("id", clerkUserId)
       .first("id");
     if (existing) {

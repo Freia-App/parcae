@@ -1,7 +1,7 @@
 /**
  * Unit tests for the LISTEN/NOTIFY trigger DDL helpers.
  *
- * Most don't touch Postgres — they validate the SQL templates. Real trigger
+ * Most don't touch Postgres: they validate the SQL templates. Real trigger
  * correctness is covered by the integration suite when Postgres is available,
  * and the second-run case below runs against it.
  */
@@ -20,7 +20,6 @@ import {
 import {
   createPostgresTestDatabase,
   describePostgres,
-  itPostgres,
   type PostgresTestDatabase,
 } from "./postgres-test";
 
@@ -167,7 +166,7 @@ describePostgres("ensureChangeTriggers on Postgres", () => {
     await pg?.close();
   });
 
-  itPostgres("a second schema run issues no trigger DDL, so a write held open on the table does not stop it", async () => {
+  it("a second schema run issues no trigger DDL, so a write held open on the table does not stop it", async () => {
     pg = await createPostgresTestDatabase();
     await pg.db.schema.createTable("posts", (t) => {
       t.string("id").primary();

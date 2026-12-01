@@ -131,7 +131,7 @@ const SYSTEM_DATA_KEYS = new Set([
 
 const LOCK_NOT_AVAILABLE = "55P03";
 
-function tableName(modelClass: ModelConstructor): string {
+export function tableName(modelClass: ModelConstructor): string {
   return pluralize(modelClass.type);
 }
 
@@ -2593,7 +2593,7 @@ export class BackendAdapter implements ModelAdapter {
     } else {
       try {
         const result = await kx.raw(
-          "SELECT * FROM pg_indexes WHERE schemaname = current_schema() AND tablename = ?",
+          "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND tablename = ?",
           [table],
         );
         existingIndexes = result.rows.map((r: any) => r.indexname);
@@ -2727,7 +2727,7 @@ export class BackendAdapter implements ModelAdapter {
     table: string,
     fields: string[],
     kx: any = this.write,
-    existingIndexes: string[] = [],
+    existingIndexes: string[],
   ): Promise<void> {
     await this._ensureSearchExtensions();
 

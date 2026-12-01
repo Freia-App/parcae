@@ -31,7 +31,6 @@
   },
   "dependencies": {
     "@clerk/backend": "^3.7.1",
-    "pluralize": "^8.0.0",
     "svix": "^1.95.2"
   },
   "peerDependencies": {
@@ -44,7 +43,6 @@
     "@parcae/model": "workspace:*",
     "@parcae/sdk": "workspace:*",
     "@types/node": "^25.9.3",
-    "@types/pluralize": "^0.0.33",
     "tsup": "^8.5.1",
     "typescript": "^6.0.3",
     "vitest": "^4.1.9"

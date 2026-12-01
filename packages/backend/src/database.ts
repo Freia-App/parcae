@@ -43,8 +43,8 @@ const REQUEST_STATEMENT_MS = 2 * 60_000;
 const JOB_STATEMENT_MS = 5 * 60_000;
 const IDLE_IN_TRANSACTION_MS = 5 * 60_000;
 // A table change queues behind every open transaction on its table, and every
-// clinic's query on that table then queues behind the change. Past this wait
-// the change fails, naming its statement, and the release is pressed again.
+// query on that table then queues behind the change. Past this wait the
+// change fails, naming its statement, and the schema step is run again.
 const SCHEMA_LOCK_MS = 5_000;
 
 /**
