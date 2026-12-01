@@ -284,7 +284,7 @@ describe("clerk server adapter", () => {
     expect(mocks.getUser).not.toHaveBeenCalled();
   });
 
-  it("refuses a user deleted in Clerk whose row another server still reads", async () => {
+  it("refuses a user whose deletion tombstone is there while their row still is", async () => {
     const ctx = setupContext();
     ctx.rows.set("user_1", { id: "user_1" });
     ctx.tombstones.set("user_1", new Date());
