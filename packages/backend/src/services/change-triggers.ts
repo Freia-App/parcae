@@ -9,7 +9,7 @@
  *   - `id` — primary key (always present, NEW.id on insert/update,
  *            OLD.id on delete)
  *   - `changedFields` — top-level columns whose values changed on UPDATE
- *   - `tenant`, `oldTenant` — on a table whose trigger names its tenant
+ *   - `tenant`, `oldTenant`: on a table whose trigger names its tenant
  *     column, that column's value after and before the write (null where
  *     the write has no such side: an insert has no before, a delete no
  *     after). Absent on every other table.
