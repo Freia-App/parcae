@@ -52,7 +52,9 @@ export {
   extractExpandFields,
   orderEmissionDisabled,
   pinTenant,
+  readsTables,
   stripExpandSteps,
+  tablesReadBy,
   tenantPinOf,
 } from "./adapters/types";
 export type {

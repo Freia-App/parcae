@@ -56,6 +56,7 @@ import {
   extractExpandFields,
   SESSION_BOUNDARY_ERRORS,
   stripExpandSteps,
+  tablesReadBy,
   tenantPinOf,
 } from "@parcae/model";
 import type { BackendAdapter } from "../adapters/model";
@@ -108,6 +109,8 @@ export interface PreparedClientQuery {
   denied: ReadonlySet<string>;
   /** The tenant the read scope pinned the query to (`pinTenant`), else null. */
   tenant: string | null;
+  /** The other tables the read scope declared it reads (`readsTables`). */
+  reads: readonly string[];
 }
 
 /**
@@ -187,6 +190,7 @@ export function prepareClientQuery(
     steps,
     denied,
     tenant: tenantPinOf(scopeResult as ScopeResult),
+    reads: tablesReadBy(scopeResult as ScopeResult),
   };
 }
 
@@ -239,7 +243,7 @@ export async function runQuerySubscription(
     );
   }
 
-  const { query, countQuery, expandResolved, steps, tenant } = prep;
+  const { query, countQuery, expandResolved, steps, tenant, reads } = prep;
 
   // Synchronous up to `subscribe` reading the socket's generation, so a
   // boundary after this check is still caught by the manager's own fence.
@@ -248,7 +252,7 @@ export async function runQuerySubscription(
   }
   const [sub, totalCount] = await Promise.all([
     adapter.subscriptions.subscribe(
-      { socketId, query, expand: expandResolved, steps, user, tenant },
+      { socketId, query, expand: expandResolved, steps, user, tenant, reads },
       { force },
     ),
     adapter.executeSubscriptionCount(countQuery),

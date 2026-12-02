@@ -15,7 +15,7 @@ function plan(
     steps?: Array<{ method: string; args: unknown[] }>;
     sql?: string;
     tenant?: string | null;
-    probeInserts?: boolean;
+    reads?: string[];
   } = {},
 ): ListPlan {
   const query = { __modelClass: { __schema: SCHEMA } } as any;
@@ -24,7 +24,7 @@ function plan(
     options.steps as any,
     options.sql ?? "select * from tasks",
     options.tenant === undefined ? "a" : options.tenant,
-    options.probeInserts ?? false,
+    options.reads ?? [],
   );
 }
 
@@ -87,10 +87,10 @@ describe("change router", () => {
     expect(routeChange(change("update", ["status"]), paged, idle)).toBe("whole");
   });
 
-  it("probes an insert on a model that opted in, and re-runs it on one that has not", () => {
-    expect(routeChange(change("insert"), plan({ tenant: null, probeInserts: true }), idle)).toBe(
-      "rows",
-    );
-    expect(routeChange(change("insert"), plan({ tenant: null }), idle)).toBe("whole");
+  it("probes an insert on any list, and re-runs a list for a change to a table its scope reads", () => {
+    expect(routeChange(change("insert"), plan({ tenant: null }), idle)).toBe("rows");
+    const reader = plan({ reads: ["teams"] });
+    const teams: Change = { ...change("update", ["members"]), table: "teams" };
+    expect(routeChange(teams, reader, idle)).toBe("whole");
   });
 });

@@ -18,8 +18,12 @@ export interface ListPlan {
    * template list, a scope that declared nothing).
    */
   tenant: string | null;
-  /** The model's `realtime.probeInserts`: an insert is probed, not re-run. */
-  probeInserts: boolean;
+  /**
+   * The tables the list's scope or its model's `sanitize()` reads besides
+   * the row (`readsTables`, `realtime.reads`): a change to one may change
+   * what the list's reader sees without touching a row it holds.
+   */
+  reads: ReadonlySet<string>;
   hasLimit: boolean;
   hasOffset: boolean;
   hasOpaqueOrder: boolean;
@@ -67,6 +71,7 @@ export function routeChange(
   list: ListState,
   read?: StoredRead,
 ): Route {
+  if (plan.reads.has(change.table)) return "whole";
   if (mayRuleOut(change, plan, list)) {
     // A deleted row the list does not hold needs nothing more.
     if (change.op === "delete") return "skip";
@@ -79,12 +84,11 @@ export function routeChange(
 
 /**
  * Whether the list can be left alone when its own steps reject the row: its
- * scope declares its tenant, which declares it reads only the row (a scope
- * that reads another table, such as who may read the row, re-applies to the
- * rows the list holds on each change, as before); it does not hold the row;
- * no re-run that may have read the row's old state is under way; and a row
- * it never held cannot move its page (only an insert can say that of a page
- * past the first).
+ * scope declares its tenant, and every other table it reads is declared, so
+ * a change there re-runs it; it does not hold the row; no re-run that may
+ * have read the row's old state is under way; and a row it never held
+ * cannot move its page (only an insert can say that of a page past the
+ * first).
  */
 function mayRuleOut(change: Change, plan: ListPlan, list: ListState): boolean {
   return (
@@ -96,10 +100,11 @@ function mayRuleOut(change: Change, plan: ListPlan, list: ListState): boolean {
 }
 
 function needsWhole(change: Change, plan: ListPlan): boolean {
-  // A new row changes a list only when it passes the list's filter, which
-  // the insert probe asks first, whatever page the list shows, on a model
-  // that declared its scope reads only the row.
-  if (change.op === "insert") return !plan.probeInserts;
+  // A new row changes a list only when it passes the list's scoped filter,
+  // which the insert probe asks first, whatever page the list shows. What a
+  // reader may see of the rows already there changes with the tables the
+  // scope reads, whose own changes re-run the list.
+  if (change.op === "insert") return false;
   if (change.op !== "update") return true;
   if (plan.hasOffset || plan.hasOpaqueOrder) return true;
   if (plan.hasLimit && !plan.hasStableOrder) return true;
@@ -115,7 +120,7 @@ export function listPlan(
   steps: readonly QueryStep[] | undefined,
   sql: string,
   tenant: string | null,
-  probeInserts: boolean,
+  reads: Iterable<string>,
 ): ListPlan {
   const orderFields = new Set<string>();
   const hasLimit = /\blimit\b/i.test(sql);
@@ -156,7 +161,7 @@ export function listPlan(
   }
   return {
     tenant,
-    probeInserts,
+    reads: new Set(reads),
     hasLimit,
     hasOffset,
     hasOpaqueOrder,

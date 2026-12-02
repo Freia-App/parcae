@@ -199,6 +199,33 @@ export function tenantPinOf(scope: ScopeResult | undefined): string | null {
   return typeof tenant === "string" ? tenant : null;
 }
 
+const TABLES_READ = Symbol.for("parcae.scope.reads");
+
+/**
+ * Declares the tables a read scope's modifier reads besides the row itself
+ * (a subquery on who may read it), its own table included when a subquery
+ * reads that too. A change to one of them re-runs every open list of the
+ * scope in that change's tenant, which is how a list drops what its reader
+ * just lost; a table read and not declared leaves the list showing it. As
+ * with `pinTenant`, build it in the same call that writes the condition.
+ */
+export function readsTables<T extends (qb: any) => any>(
+  tables: readonly string[],
+  modifier: T,
+): T {
+  Object.defineProperty(modifier, TABLES_READ, { value: Object.freeze([...tables]) });
+  return modifier;
+}
+
+/** The tables a scope result declared with `readsTables`, else none. */
+export function tablesReadBy(scope: ScopeResult | undefined): readonly string[] {
+  const tables =
+    typeof scope === "function"
+      ? (scope as unknown as Record<symbol, unknown>)[TABLES_READ]
+      : undefined;
+  return Array.isArray(tables) ? tables : [];
+}
+
 /**
  * A scope function receives the request context and returns a ScopeResult.
  */

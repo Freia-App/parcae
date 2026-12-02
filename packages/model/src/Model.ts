@@ -691,6 +691,19 @@ export class Model extends EventEmitter {
   };
   static indexes?: (string | string[])[];
   static searchFields?: string[];
+  /**
+   * Realtime tuning for this model's open lists: `debounceMs` and
+   * `maxWaitMs` coalesce a burst of writes into one re-run, and `reads`
+   * names the tables `sanitize()` reads besides the row (a signed link
+   * checked against another table), whose changes re-run every open list of
+   * the model in their tenant. Tables a read scope reads are declared on the
+   * scope (`readsTables`).
+   */
+  static realtime?: {
+    debounceMs?: number;
+    maxWaitMs?: number;
+    reads?: readonly string[];
+  };
   static managed: boolean = true;
   /**
    * Field-level write protection. Listed columns are stripped from

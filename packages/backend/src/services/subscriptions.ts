@@ -165,6 +165,8 @@ interface SubscriptionOptions {
   steps?: QueryStep[];
   /** The tenant the read scope pinned the query to; null or absent for any. */
   tenant?: string | null;
+  /** The other tables the read scope declared it reads (`readsTables`). */
+  reads?: readonly string[];
 }
 
 interface SubscribeExtraOptions {
@@ -366,33 +368,72 @@ function stripVolatilePatchOps(patch: Operation[]): Operation[] {
  *   ```
  *  to coalesce writes more aggressively on hot tables.
  *
- * `probeInserts: true` lets an insert re-run an open list only when the new
- * row passes the list's filter. Declare it only on a model whose read scope
- * reads nothing but the row itself: a scope that reads another table (a team
- * membership) is re-applied to every open list by the full re-run an insert
- * otherwise gets, and that is how a list drops rows its reader lost.
+ * `reads` names the tables the model's `sanitize()` reads besides the row.
  */
 function realtimeOverridesFor(query: QueryChain<any>): {
   debounceMs?: number;
   maxWaitMs?: number;
-  probeInserts?: boolean;
+  reads?: readonly string[];
 } {
   const modelClass = query.__modelClass as
     | {
         realtime?: {
           debounceMs?: number;
           maxWaitMs?: number;
-          probeInserts?: boolean;
+          reads?: readonly string[];
         };
       }
     | undefined;
   const realtime = modelClass?.realtime;
   if (!realtime || typeof realtime !== "object") return {};
-  const out: { debounceMs?: number; maxWaitMs?: number; probeInserts?: boolean } = {};
+  const out: { debounceMs?: number; maxWaitMs?: number; reads?: readonly string[] } = {};
   if (typeof realtime.debounceMs === "number") out.debounceMs = realtime.debounceMs;
   if (typeof realtime.maxWaitMs === "number") out.maxWaitMs = realtime.maxWaitMs;
-  if (realtime.probeInserts === true) out.probeInserts = true;
+  if (Array.isArray(realtime.reads)) out.reads = realtime.reads;
   return out;
+}
+
+type TenantIndex = Map<string, Map<string | null, Set<string>>>;
+
+function indexBy(index: TenantIndex, key: string, tenant: string | null): Set<string> {
+  let byTenant = index.get(key);
+  if (!byTenant) {
+    byTenant = new Map();
+    index.set(key, byTenant);
+  }
+  let bucket = byTenant.get(tenant);
+  if (!bucket) {
+    bucket = new Set();
+    byTenant.set(tenant, bucket);
+  }
+  return bucket;
+}
+
+function unindexBy(
+  index: TenantIndex,
+  key: string,
+  tenant: string | null,
+  hash: string,
+): void {
+  const byTenant = index.get(key);
+  const bucket = byTenant?.get(tenant);
+  bucket?.delete(hash);
+  if (bucket?.size === 0) byTenant!.delete(tenant);
+  if (byTenant?.size === 0) index.delete(key);
+}
+
+/** The hashes in one key's tenant buckets that a change can reach (`tenantsReached`). */
+function* routedHashes(
+  byTenant: Map<string | null, Set<string>> | undefined,
+  change?: Change,
+): Iterable<string> {
+  if (!byTenant) return;
+  const tenants = change ? tenantsReached(change) : null;
+  if (tenants === null) {
+    for (const bucket of byTenant.values()) yield* bucket;
+    return;
+  }
+  for (const tenant of tenants) yield* byTenant.get(tenant) ?? [];
 }
 
 function ordersEqual(a: string[], b: string[]): boolean {
@@ -444,6 +485,10 @@ export class QuerySubscriptionManager {
   private changeRevisions = new Map<string, number>();
   /** Changes by model and the tenant they named (null: a change that named none). */
   private tenantRevisions = new Map<string, Map<string | null, number>>();
+  /** Cached query hashes by a table their scope reads, then by tenant (null: any). */
+  private readIndex = new Map<string, Map<string | null, Set<string>>>();
+  /** Changes by table, for a list opening while a table it reads changes. */
+  private tableRevisions = new Map<string, number>();
   private refreshRevision = 0;
   /**
    * Secondary index from expanded-target-type → cached query hashes.
@@ -565,13 +610,10 @@ export class QuerySubscriptionManager {
             user,
             expand,
             emitOrder: !orderOptedOut,
-            plan: listPlan(
-              query,
-              steps,
-              compiled.sql,
-              tenant,
-              realtimeOverridesFor(query).probeInserts === true,
-            ),
+            plan: listPlan(query, steps, compiled.sql, tenant, [
+              ...(opts.reads ?? []),
+              ...(realtimeOverridesFor(query).reads ?? []),
+            ]),
           });
           this.creating.set(hash, creation);
         }
@@ -656,6 +698,9 @@ export class QuerySubscriptionManager {
     const revisions = new Map(
       [...watchedTypes].map((type) => [type, revisionOf(type)]),
     );
+    const tableRevisionsBefore = [...plan.reads].map(
+      (table) => this.tableRevisions.get(table) ?? 0,
+    );
     const refreshRevision = this.refreshRevision;
     const rows = await this._execQuery(query, expand, user);
     const result = new Map<string, Record<string, any>>();
@@ -693,17 +738,10 @@ export class QuerySubscriptionManager {
     };
     this.queries.set(hash, cached);
 
-    let byTenant = this.typeIndex.get(modelType);
-    if (!byTenant) {
-      byTenant = new Map();
-      this.typeIndex.set(modelType, byTenant);
+    indexBy(this.typeIndex, modelType, tenant).add(hash);
+    for (const table of plan.reads) {
+      indexBy(this.readIndex, table, tenant).add(hash);
     }
-    let bucket = byTenant.get(tenant);
-    if (!bucket) {
-      bucket = new Set();
-      byTenant.set(tenant, bucket);
-    }
-    bucket.add(hash);
     for (const exp of expand) {
       let bucket = this.expandTargetIndex.get(exp.targetType);
       if (!bucket) {
@@ -714,7 +752,11 @@ export class QuerySubscriptionManager {
     }
     cached.needsCreationReconcile =
       refreshRevision !== this.refreshRevision ||
-      [...revisions].some(([type, revision]) => revisionOf(type) !== revision);
+      [...revisions].some(([type, revision]) => revisionOf(type) !== revision) ||
+      [...plan.reads].some(
+        (table, i) =>
+          (this.tableRevisions.get(table) ?? 0) !== tableRevisionsBefore[i],
+      );
     return cached;
   }
 
@@ -794,11 +836,10 @@ export class QuerySubscriptionManager {
     cached.generation++;
     this._teardownCoalesce(cached);
     this.queries.delete(cached.hash);
-    const byTenant = this.typeIndex.get(cached.modelType);
-    const bucket = byTenant?.get(cached.plan.tenant);
-    bucket?.delete(cached.hash);
-    if (bucket?.size === 0) byTenant!.delete(cached.plan.tenant);
-    if (byTenant?.size === 0) this.typeIndex.delete(cached.modelType);
+    unindexBy(this.typeIndex, cached.modelType, cached.plan.tenant, cached.hash);
+    for (const table of cached.plan.reads) {
+      unindexBy(this.readIndex, table, cached.plan.tenant, cached.hash);
+    }
     for (const exp of cached.expand) {
       this.expandTargetIndex.get(exp.targetType)?.delete(cached.hash);
     }
@@ -841,6 +882,17 @@ export class QuerySubscriptionManager {
     }
     if (change && absent.length > 0) void this._admit(modelType, change, absent);
 
+    if (change) {
+      this.tableRevisions.set(
+        change.table,
+        (this.tableRevisions.get(change.table) ?? 0) + 1,
+      );
+      for (const hash of routedHashes(this.readIndex.get(change.table), change)) {
+        const cached = this.queries.get(hash);
+        if (cached) this._apply(cached, change, this._route(cached, change));
+      }
+    }
+
     const viaExpand = this.expandTargetIndex.get(modelType);
     if (!viaExpand || viaExpand.size === 0) return;
     for (const hash of viaExpand) {
@@ -876,15 +928,8 @@ export class QuerySubscriptionManager {
   }
 
   /** The lists of `modelType` a change can reach (`tenantsReached`). */
-  private *_routedHashes(modelType: string, change?: Change): Iterable<string> {
-    const byTenant = this.typeIndex.get(modelType);
-    if (!byTenant) return;
-    const tenants = change ? tenantsReached(change) : null;
-    if (tenants === null) {
-      for (const bucket of byTenant.values()) yield* bucket;
-      return;
-    }
-    for (const tenant of tenants) yield* byTenant.get(tenant) ?? [];
+  private _routedHashes(modelType: string, change?: Change): Iterable<string> {
+    return routedHashes(this.typeIndex.get(modelType), change);
   }
 
   private _route(cached: CachedQuery, change: Change, read?: StoredRead): Route {
