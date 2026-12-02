@@ -175,9 +175,9 @@ const TENANT_PIN = Symbol.for("parcae.scope.tenant");
 /**
  * Declares that a read scope's modifier keeps every row to one tenant: the
  * app's tenant column (`createApp({ tenantColumn })`) equals `tenant` as a
- * condition of the whole scope, and every other condition reads the row
- * itself, no other table. Realtime then re-checks a list of this scope only
- * for changes to that tenant's rows, and rules it out on the list's own
+ * condition of the whole scope, and any other table a condition reads is
+ * declared with `readsTables`. Realtime then re-checks a list of this scope
+ * only for changes to that tenant's rows, and rules it out on the list's own
  * steps after one read of a changed row. A declaration the modifier does
  * not keep leaves a list blind to changes in rows it shows, so build it in
  * the same call that writes the condition.
@@ -197,6 +197,35 @@ export function tenantPinOf(scope: ScopeResult | undefined): string | null {
       ? (scope as unknown as Record<symbol, unknown>)[TENANT_PIN]
       : undefined;
   return typeof tenant === "string" ? tenant : null;
+}
+
+const TABLES_READ = Symbol.for("parcae.scope.reads");
+
+/**
+ * Declares the tables a read scope's modifier reads besides the row itself
+ * (a subquery on who may read it), its own table included when a subquery
+ * reads that too. A change to one of them re-runs every open list of the
+ * scope in that change's tenant, which is how a list drops what its reader
+ * just lost; a table read and not declared leaves the list showing it. As
+ * with `pinTenant`, build it in the same call that writes the condition.
+ * `"table.column"` declares a table the condition reads only those columns
+ * of (with its id): an update to its other columns leaves the list alone.
+ */
+export function readsTables<T extends (qb: any) => any>(
+  tables: readonly string[],
+  modifier: T,
+): T {
+  Object.defineProperty(modifier, TABLES_READ, { value: Object.freeze([...tables]) });
+  return modifier;
+}
+
+/** The tables a scope result declared with `readsTables`, else none. */
+export function tablesReadBy(scope: ScopeResult | undefined): readonly string[] {
+  const tables =
+    typeof scope === "function"
+      ? (scope as unknown as Record<symbol, unknown>)[TABLES_READ]
+      : undefined;
+  return Array.isArray(tables) ? tables : [];
 }
 
 /**

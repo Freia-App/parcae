@@ -232,6 +232,9 @@ describe('ChangeBus', () => {
       { table: 'tasks', op: 'insert', id: 't2', tenant: 'a', oldTenant: null },
       { table: 'tasks', op: 'update', id: 't3', tenant: 'a', oldTenant: 'a' },
       { table: 'tasks', op: 'update', id: 't4', tenant: null, oldTenant: null },
+      { table: 'tasks', op: 'update', id: 't5', tenant: 'a', oldTenant: null },
+      { table: 'tasks', op: 'update', id: 't6', tenant: null, oldTenant: 'b' },
+      { table: 'tasks', op: 'update', id: 't7', tenant: '', oldTenant: null },
       { table: 'users', op: 'update', id: 'u1' },
     ]) {
       pg.clients[0]!.emit('notification', {
@@ -245,6 +248,9 @@ describe('ChangeBus', () => {
       ['a'],
       ['a'],
       [],
+      ['a', ''],
+      ['b', ''],
+      [''],
       undefined,
     ]);
     await bus.stop();

@@ -107,7 +107,7 @@ describePostgres("change triggers — empty-string moves and rolling trigger upg
       });
 
       // Unassigned fax (org = "") assigned to clinic A, bounced back to "",
-      // and NULL -> clinic A -> NULL.
+      // and NULL -> clinic A -> NULL, whose side with no clinic reads as "".
       await pg.db(table).insert({ id: "r1", org: "" });
       await pg.db(table).where({ id: "r1" }).update({ org: "clinic-a" });
       await pg.db(table).where({ id: "r1" }).update({ org: "" });
@@ -124,8 +124,8 @@ describePostgres("change triggers — empty-string moves and rolling trigger upg
         ["update:r1", ["clinic-a", ""]],
         ["update:r1", ["", "clinic-a"]],
         ["insert:r2", []],
-        ["update:r2", ["clinic-a"]],
-        ["update:r2", ["clinic-a"]],
+        ["update:r2", ["clinic-a", ""]],
+        ["update:r2", ["clinic-a", ""]],
       ]);
     },
   );

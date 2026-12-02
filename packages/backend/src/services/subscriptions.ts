@@ -31,7 +31,6 @@ import {
   orderEmissionDisabled,
   type QueryChain,
   type QueryStep,
-  type SchemaDefinition,
 } from "@parcae/model";
 import fastJsonPatch from "fast-json-patch";
 import type { Operation } from "fast-json-patch";
@@ -43,6 +42,15 @@ import {
   type ResolvedExpand,
 } from "./hydrate-expansions";
 import type { Change } from "./change-bus";
+import {
+  listPlan,
+  routeChange,
+  readChanged,
+  tenantsReached,
+  type ListPlan,
+  type Route,
+  type StoredRead,
+} from "./change-router";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -65,12 +73,6 @@ interface CachedQuery {
   /** Invalidated before this cache identity is removed or replaced. */
   generation: number;
   modelType: string;
-  /**
-   * The tenant the read scope holds every row to (`pinTenant`), or null for
-   * a list that may hold any tenant's rows (a staff console, a shared
-   * template list, a scope that declared nothing).
-   */
-  tenant: string | null;
   query: QueryChain<any>;
   /** Request user used for model `sanitize(user)` during re-evals. */
   user: SanitizerUser;
@@ -106,17 +108,8 @@ interface CachedQuery {
    * caller actually wants.
    */
   emitOrder: boolean;
-  /** The model's `realtime.probeInserts`: an insert is probed, not re-run. */
-  probeInserts: boolean;
-  dependency: {
-    hasLimit: boolean;
-    hasOffset: boolean;
-    hasOpaqueOrder: boolean;
-    hasStableOrder: boolean;
-    orderFields: ReadonlySet<string>;
-    /** The query's own steps on one stored row; false only when they reject it. */
-    admits: (row: Record<string, unknown>) => boolean;
-  };
+  /** What a change does to this list is decided on this (`change-router`). */
+  plan: ListPlan;
   creationReconcile: Promise<void> | null;
   needsCreationReconcile: boolean;
   /** Coalescing state, lazily initialised on first onModelChange. */
@@ -173,6 +166,8 @@ interface SubscriptionOptions {
   steps?: QueryStep[];
   /** The tenant the read scope pinned the query to; null or absent for any. */
   tenant?: string | null;
+  /** The other tables the read scope declared it reads (`readsTables`). */
+  reads?: readonly string[];
 }
 
 interface SubscribeExtraOptions {
@@ -295,152 +290,6 @@ function stableStringify(value: unknown): string {
   });
 }
 
-function dependencyPlan(
-  query: QueryChain<any>,
-  steps: readonly QueryStep[] | undefined,
-  sql: string,
-): CachedQuery["dependency"] {
-  const orderFields = new Set<string>();
-  const hasLimit = /\blimit\b/i.test(sql);
-  let hasOffset = /\boffset\b/i.test(sql);
-  for (const step of steps ?? []) {
-    if (step.method === "offset" && Number(step.args[0]) > 0) hasOffset = true;
-    if (step.method === "orderBy" && typeof step.args[0] === "string") {
-      orderFields.add(step.args[0]);
-    }
-    if (
-      step.method === "search" &&
-      typeof step.args[0] === "string" &&
-      step.args[0].trim().length > 0
-    ) {
-      const searchFields = query.__modelClass.searchFields ?? [];
-      for (const field of searchFields) orderFields.add(field);
-    }
-  }
-  const orderClause = sql.match(
-    /\border\s+by\s+(.+?)(?:\s+limit\b|\s+offset\b|$)/i,
-  )?.[1];
-  const parsedOrderFields = new Set<string>();
-  let hasOpaqueOrder = false;
-  if (orderClause) {
-    for (const term of orderClause.split(",")) {
-      const match = term.trim().match(
-        /^(?:(?:"[^"]+"|[a-zA-Z_]\w*)\.)?(?:"([^"]+)"|([a-zA-Z_]\w*))(?:\s+(?:asc|desc))?(?:\s+nulls\s+(?:first|last))?$/i,
-      );
-      const field = match?.[1] ?? match?.[2];
-      if (!field || !orderFields.has(field)) {
-        hasOpaqueOrder = true;
-        break;
-      }
-      parsedOrderFields.add(field);
-    }
-    if (parsedOrderFields.size !== orderFields.size) hasOpaqueOrder = true;
-    if (!parsedOrderFields.has("id")) hasOpaqueOrder = true;
-  }
-  return {
-    hasLimit,
-    hasOffset,
-    hasOpaqueOrder,
-    hasStableOrder:
-      Boolean(orderClause) &&
-      !hasOpaqueOrder &&
-      parsedOrderFields.has("id"),
-    orderFields,
-    admits: filterOf(steps, query.__modelClass?.__schema),
-  };
-}
-
-/**
- * The query's own steps as a test on one stored row. A client's predicates
- * reach SQL as one AND group beside the scope, so a plain equality, list or
- * null step that rejects a row rejects it for the query; an `orWhere` can
- * admit what the others reject. Only a column the model declares as text, a
- * reference or a number is compared, and only with a value of that type: a
- * json value, a numeric read back as text ("5.00") and an undeclared column
- * compare by Postgres's own rules, so those steps, and the scope, are left
- * to the scoped read. The test only ever rules a query out.
- */
-// Every table's own columns, which a model's schema leaves out.
-const BUILTIN_COLUMNS: SchemaDefinition = {
-  id: "string",
-  createdAt: "datetime",
-  updatedAt: "datetime",
-};
-
-function filterOf(
-  steps: readonly QueryStep[] | undefined,
-  schema: SchemaDefinition | undefined,
-): (row: Record<string, unknown>) => boolean {
-  const tests: Array<(row: Record<string, unknown>) => boolean> = [];
-  const typeOf = (name: unknown) => {
-    if (typeof name !== "string" || !schema) return undefined;
-    if (Object.hasOwn(schema, name)) return schema[name];
-    return Object.hasOwn(BUILTIN_COLUMNS, name) ? BUILTIN_COLUMNS[name] : undefined;
-  };
-  const kindOf = (name: unknown): "string" | "number" | null => {
-    const type = typeOf(name);
-    if (type === "string" || type === "text") return "string";
-    if (typeof type === "object" && type?.kind === "ref") return "string";
-    if (type === "integer" || type === "number") return "number";
-    return null;
-  };
-  // A stored NULL equals nothing; a stored value of another type is left to SQL.
-  const differs = (stored: unknown, value: string | number) =>
-    stored === null || (typeof stored === typeof value && stored !== value);
-  const isNull = (name: unknown) => {
-    if (typeof name === "string" && typeOf(name) !== undefined) {
-      tests.push((row) => row[name] === undefined || row[name] === null);
-    }
-  };
-  const equals = (name: unknown, value: unknown) => {
-    if (value === null) return isNull(name);
-    const kind = kindOf(name);
-    if (kind !== null && typeof name === "string" && typeof value === kind) {
-      tests.push((row) => !differs(row[name], value as string | number));
-    }
-  };
-  for (const step of steps ?? []) {
-    const [name, ...rest] = step.args ?? [];
-    switch (step.method) {
-      case "where":
-      case "andWhere":
-        if (name && typeof name === "object" && !("__nested" in name)) {
-          for (const [field, value] of Object.entries(name)) {
-            equals(field, value);
-          }
-        } else if (rest.length === 1) equals(name, rest[0]);
-        else if (rest.length === 2 && rest[0] === "=") equals(name, rest[1]);
-        break;
-      case "whereIn": {
-        const values = rest[0];
-        const kind = kindOf(name);
-        if (
-          kind === null ||
-          typeof name !== "string" ||
-          !Array.isArray(values) ||
-          !values.every((value) => typeof value === kind)
-        ) {
-          break;
-        }
-        tests.push((row) => values.some((value) => !differs(row[name], value)));
-        break;
-      }
-      case "whereNull":
-        isNull(name);
-        break;
-      case "whereNotNull":
-        // A json column reads a stored JSON null back as null.
-        if (typeOf(name) !== undefined && typeOf(name) !== "json") {
-          tests.push((row) => row[name as string] !== null);
-        }
-        break;
-      default:
-        if (step.method.startsWith("orWhere")) return () => true;
-    }
-  }
-  return (row) => tests.every((test) => test(row));
-}
-
 function mergeChange(previous: Change | undefined, next: Change): Change {
   if (!previous) return next;
   const changedFields =
@@ -520,33 +369,71 @@ function stripVolatilePatchOps(patch: Operation[]): Operation[] {
  *   ```
  *  to coalesce writes more aggressively on hot tables.
  *
- * `probeInserts: true` lets an insert re-run an open list only when the new
- * row passes the list's filter. Declare it only on a model whose read scope
- * reads nothing but the row itself: a scope that reads another table (a team
- * membership) is re-applied to every open list by the full re-run an insert
- * otherwise gets, and that is how a list drops rows its reader lost.
+ * `reads` names the tables the model's `sanitize()` reads besides the row.
  */
-function realtimeOverridesFor(query: QueryChain<any>): {
+interface RealtimeOverrides {
   debounceMs?: number;
   maxWaitMs?: number;
-  probeInserts?: boolean;
-} {
+  reads?: readonly string[];
+}
+
+function realtimeOverridesFor(query: QueryChain<any>): RealtimeOverrides {
   const modelClass = query.__modelClass as
-    | {
-        realtime?: {
-          debounceMs?: number;
-          maxWaitMs?: number;
-          probeInserts?: boolean;
-        };
-      }
+    | { realtime?: RealtimeOverrides }
     | undefined;
   const realtime = modelClass?.realtime;
   if (!realtime || typeof realtime !== "object") return {};
-  const out: { debounceMs?: number; maxWaitMs?: number; probeInserts?: boolean } = {};
+  const out: RealtimeOverrides = {};
   if (typeof realtime.debounceMs === "number") out.debounceMs = realtime.debounceMs;
   if (typeof realtime.maxWaitMs === "number") out.maxWaitMs = realtime.maxWaitMs;
-  if (realtime.probeInserts === true) out.probeInserts = true;
+  if (Array.isArray(realtime.reads)) out.reads = realtime.reads;
   return out;
+}
+
+type TenantIndex = Map<string, Map<string | null, Set<string>>>;
+
+function indexBy(index: TenantIndex, key: string, tenant: string | null): Set<string> {
+  let byTenant = index.get(key);
+  if (!byTenant) {
+    byTenant = new Map();
+    index.set(key, byTenant);
+  }
+  let bucket = byTenant.get(tenant);
+  if (!bucket) {
+    bucket = new Set();
+    byTenant.set(tenant, bucket);
+  }
+  return bucket;
+}
+
+function unindexBy(
+  index: TenantIndex,
+  key: string,
+  tenant: string | null,
+  hash: string,
+): void {
+  const byTenant = index.get(key);
+  const bucket = byTenant?.get(tenant);
+  bucket?.delete(hash);
+  if (bucket?.size === 0) byTenant!.delete(tenant);
+  if (byTenant?.size === 0) index.delete(key);
+}
+
+/** The hashes in one key's tenant buckets that a change can reach (`tenantsReached`). */
+function* routedHashes(
+  byTenant: Map<string | null, Set<string>> | undefined,
+  change?: Change,
+): Iterable<string> {
+  if (!byTenant) return;
+  const tenants = change ? tenantsReached(change) : null;
+  if (tenants === null) {
+    for (const bucket of byTenant.values()) yield* bucket;
+    return;
+  }
+  for (const tenant of tenants) {
+    const bucket = byTenant.get(tenant);
+    if (bucket) yield* bucket;
+  }
 }
 
 function ordersEqual(a: string[], b: string[]): boolean {
@@ -594,10 +481,17 @@ export class QuerySubscriptionManager {
   private socketGenerations = new Map<string, number>();
   private pendingSockets = new Map<string, number>();
   /** Cached query hashes by model, then by the tenant they are pinned to (null: any). */
-  private typeIndex = new Map<string, Map<string | null, Set<string>>>();
+  private typeIndex: TenantIndex = new Map();
   private changeRevisions = new Map<string, number>();
   /** Changes by model and the tenant they named (null: a change that named none). */
   private tenantRevisions = new Map<string, Map<string | null, number>>();
+  /**
+   * Cached query hashes by a table their scope or their model's `sanitize()`
+   * reads, then by tenant (null: any).
+   */
+  private readIndex: TenantIndex = new Map();
+  /** Changes by table, for a list opening while a table it reads changes. */
+  private tableRevisions = new Map<string, number>();
   private refreshRevision = 0;
   /**
    * Secondary index from expanded-target-type → cached query hashes.
@@ -715,12 +609,14 @@ export class QuerySubscriptionManager {
           creation = this._createCached({
             hash,
             modelType,
-            tenant,
             query,
             user,
             expand,
             emitOrder: !orderOptedOut,
-            dependency: dependencyPlan(query, steps, compiled.sql),
+            plan: listPlan(query, steps, compiled.sql, tenant, [
+              ...(opts.reads ?? []),
+              ...(realtimeOverridesFor(query).reads ?? []),
+            ]),
           });
           this.creating.set(hash, creation);
         }
@@ -785,15 +681,14 @@ export class QuerySubscriptionManager {
   private async _createCached(opts: {
     hash: string;
     modelType: string;
-    tenant: string | null;
     query: QueryChain<any>;
     user: SanitizerUser;
     expand: readonly ResolvedExpand[];
     emitOrder: boolean;
-    dependency: CachedQuery["dependency"];
+    plan: ListPlan;
   }): Promise<CachedQuery> {
-    const { hash, modelType, tenant, query, user, expand, emitOrder, dependency } =
-      opts;
+    const { hash, modelType, query, user, expand, emitOrder, plan } = opts;
+    const { tenant } = plan;
     const watchedTypes = new Set([
       modelType,
       ...expand.map((entry) => entry.targetType),
@@ -805,6 +700,9 @@ export class QuerySubscriptionManager {
         : (this.changeRevisions.get(type) ?? 0);
     const revisions = new Map(
       [...watchedTypes].map((type) => [type, revisionOf(type)]),
+    );
+    const tableRevisionsBefore = [...plan.reads].map(
+      (table) => this.tableRevisions.get(table) ?? 0,
     );
     const refreshRevision = this.refreshRevision;
     const rows = await this._execQuery(query, expand, user);
@@ -819,15 +717,13 @@ export class QuerySubscriptionManager {
       hash,
       generation: 0,
       modelType,
-      tenant,
       query,
       user,
       expand,
       result,
       subscribers: new Set(),
       emitOrder,
-      probeInserts: overrides.probeInserts === true,
-      dependency,
+      plan,
       creationReconcile: null,
       needsCreationReconcile: false,
       coalesce: {
@@ -845,17 +741,10 @@ export class QuerySubscriptionManager {
     };
     this.queries.set(hash, cached);
 
-    let byTenant = this.typeIndex.get(modelType);
-    if (!byTenant) {
-      byTenant = new Map();
-      this.typeIndex.set(modelType, byTenant);
+    indexBy(this.typeIndex, modelType, tenant).add(hash);
+    for (const table of plan.reads) {
+      indexBy(this.readIndex, table, tenant).add(hash);
     }
-    let bucket = byTenant.get(tenant);
-    if (!bucket) {
-      bucket = new Set();
-      byTenant.set(tenant, bucket);
-    }
-    bucket.add(hash);
     for (const exp of expand) {
       let bucket = this.expandTargetIndex.get(exp.targetType);
       if (!bucket) {
@@ -866,7 +755,11 @@ export class QuerySubscriptionManager {
     }
     cached.needsCreationReconcile =
       refreshRevision !== this.refreshRevision ||
-      [...revisions].some(([type, revision]) => revisionOf(type) !== revision);
+      [...revisions].some(([type, revision]) => revisionOf(type) !== revision) ||
+      [...plan.reads].some(
+        (table, i) =>
+          (this.tableRevisions.get(table) ?? 0) !== tableRevisionsBefore[i],
+      );
     return cached;
   }
 
@@ -946,11 +839,10 @@ export class QuerySubscriptionManager {
     cached.generation++;
     this._teardownCoalesce(cached);
     this.queries.delete(cached.hash);
-    const byTenant = this.typeIndex.get(cached.modelType);
-    const bucket = byTenant?.get(cached.tenant);
-    bucket?.delete(cached.hash);
-    if (bucket?.size === 0) byTenant!.delete(cached.tenant);
-    if (byTenant?.size === 0) this.typeIndex.delete(cached.modelType);
+    unindexBy(this.typeIndex, cached.modelType, cached.plan.tenant, cached.hash);
+    for (const table of cached.plan.reads) {
+      unindexBy(this.readIndex, table, cached.plan.tenant, cached.hash);
+    }
     for (const exp of cached.expand) {
       this.expandTargetIndex.get(exp.targetType)?.delete(cached.hash);
     }
@@ -980,18 +872,41 @@ export class QuerySubscriptionManager {
       byTenant.set(tenant, (byTenant.get(tenant) ?? 0) + 1);
     }
     const absent: CachedQuery[] = [];
-    for (const hash of this._routedHashes(modelType, change)) {
+    const routed = new Set<string>();
+    for (const hash of routedHashes(this.typeIndex.get(modelType), change)) {
       const cached = this.queries.get(hash);
       if (!cached) continue;
+      routed.add(hash);
       if (!change) {
         this._scheduleFullReeval(cached);
-      } else if (!this._mayRuleOut(cached, change)) {
-        this._scheduleChange(cached, change);
-      } else if (change.op !== "delete") {
-        absent.push(cached);
+        continue;
       }
+      const route = this._route(cached, change);
+      if (route === "read") absent.push(cached);
+      else this._apply(cached, change, route);
     }
     if (change && absent.length > 0) void this._admit(modelType, change, absent);
+
+    if (change) {
+      this.tableRevisions.set(
+        change.table,
+        (this.tableRevisions.get(change.table) ?? 0) + 1,
+      );
+      // A row a list reads that has no tenant (on either side of the
+      // change) may still decide the rows of any tenant's lists, so it
+      // reaches them all.
+      const reach =
+        change.tenants && change.tenants.length > 0 && change.tenants.every(Boolean)
+          ? change
+          : { ...change, tenants: undefined };
+      for (const hash of routedHashes(this.readIndex.get(change.table), reach)) {
+        const cached = this.queries.get(hash);
+        // A list routed above for its own row is done.
+        if (cached && !routed.has(hash) && readChanged(change, cached.plan)) {
+          this._apply(cached, change, "whole");
+        }
+      }
+    }
 
     const viaExpand = this.expandTargetIndex.get(modelType);
     if (!viaExpand || viaExpand.size === 0) return;
@@ -1027,39 +942,21 @@ export class QuerySubscriptionManager {
     return (byTenant?.get(null) ?? 0) + (byTenant?.get(tenant) ?? 0);
   }
 
-  /**
-   * The lists a change can reach: those pinned to a tenant the row had before
-   * or after it, and those pinned to none. A change that names no tenant
-   * reaches every list of its model.
-   */
-  private *_routedHashes(modelType: string, change?: Change): Iterable<string> {
-    const byTenant = this.typeIndex.get(modelType);
-    if (!byTenant) return;
-    if (!change?.tenants) {
-      for (const bucket of byTenant.values()) yield* bucket;
-      return;
-    }
-    yield* byTenant.get(null) ?? [];
-    for (const tenant of change.tenants) yield* byTenant.get(tenant) ?? [];
+  private _route(cached: CachedQuery, change: Change, read?: StoredRead): Route {
+    return routeChange(
+      change,
+      cached.plan,
+      {
+        holds: cached.result.has(change.id),
+        rerunning: cached.coalesce.inFlight !== null,
+      },
+      read,
+    );
   }
 
-  /**
-   * Whether the list can be left alone when its own steps reject the row: its
-   * scope declares its tenant, which declares it reads only the row (a scope
-   * that reads another table, such as who may read the row, re-applies to
-   * the rows the list holds on each change, as before); it does not hold the
-   * row; no re-run that may have read the row's old state is under way; and
-   * a row it never held cannot move its page (only an insert can say that of
-   * a page past the first). A deleted row the list does not hold needs
-   * nothing more.
-   */
-  private _mayRuleOut(cached: CachedQuery, change: Change): boolean {
-    return (
-      cached.tenant !== null &&
-      !cached.result.has(change.id) &&
-      !cached.coalesce.inFlight &&
-      (change.op === "insert" || !cached.dependency.hasOffset)
-    );
+  private _apply(cached: CachedQuery, change: Change, route: Route): void {
+    if (route === "whole") this._scheduleFullReeval(cached);
+    else if (route === "rows") this._scheduleRootRefresh(cached, change);
   }
 
   /**
@@ -1072,12 +969,11 @@ export class QuerySubscriptionManager {
     change: Change,
     absent: readonly CachedQuery[],
   ): Promise<void> {
-    const row = await this._readRow(absent[0]!.query, modelType, change.id);
+    const read: StoredRead = {
+      row: await this._readRow(absent[0]!.query, modelType, change.id),
+    };
     for (const cached of absent) {
-      const rejected =
-        row === null || (row !== undefined && !cached.dependency.admits(row));
-      if (rejected && this._mayRuleOut(cached, change)) continue;
-      this._scheduleChange(cached, change);
+      this._apply(cached, change, this._route(cached, change, read));
     }
   }
 
@@ -1104,36 +1000,6 @@ export class QuerySubscriptionManager {
   }
 
   // ── Re-evaluation ──────────────────────────────────────────────────
-
-  private _scheduleChange(cached: CachedQuery, change: Change): void {
-    if (this._requiresFullReeval(cached, change)) {
-      this._scheduleFullReeval(cached);
-    } else {
-      this._scheduleRootRefresh(cached, change);
-    }
-  }
-
-  private _requiresFullReeval(cached: CachedQuery, change: Change): boolean {
-    // A new row changes a list only when it passes the list's filter, which
-    // the insert probe asks first, whatever page the list shows, on a model
-    // that declared its scope reads only the row (realtimeOverridesFor).
-    if (change.op === "insert") return !cached.probeInserts;
-    if (change.op !== "update") return true;
-    if (cached.dependency.hasOffset || cached.dependency.hasOpaqueOrder) {
-      return true;
-    }
-    if (
-      cached.dependency.hasLimit &&
-      !cached.dependency.hasStableOrder
-    ) {
-      return true;
-    }
-    if (change.changedFields === null) return true;
-    return change.changedFields.some(
-      (field) =>
-        field === "id" || cached.dependency.orderFields.has(field),
-    );
-  }
 
   private _scheduleFullReeval(cached: CachedQuery): void {
     cached.coalesce.full = true;
