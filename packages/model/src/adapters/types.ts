@@ -208,6 +208,8 @@ const TABLES_READ = Symbol.for("parcae.scope.reads");
  * scope in that change's tenant, which is how a list drops what its reader
  * just lost; a table read and not declared leaves the list showing it. As
  * with `pinTenant`, build it in the same call that writes the condition.
+ * `"table.column"` declares a table the condition reads only those columns
+ * of (with its id): an update to its other columns leaves the list alone.
  */
 export function readsTables<T extends (qb: any) => any>(
   tables: readonly string[],

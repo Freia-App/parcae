@@ -24,6 +24,11 @@ export interface ListPlan {
    * what the list's reader sees without touching a row it holds.
    */
   reads: ReadonlySet<string>;
+  /**
+   * Of `reads`, the tables declared only by column (`"table.column"`): a
+   * change there touches the list only when it may change one of them.
+   */
+  readColumns: ReadonlyMap<string, ReadonlySet<string>>;
   hasLimit: boolean;
   hasOffset: boolean;
   hasOpaqueOrder: boolean;
@@ -71,7 +76,7 @@ export function routeChange(
   list: ListState,
   read?: StoredRead,
 ): Route {
-  if (plan.reads.has(change.table)) return "whole";
+  if (readChanged(change, plan)) return "whole";
   if (mayRuleOut(change, plan, list)) {
     // A deleted row the list does not hold needs nothing more.
     if (change.op === "delete") return "skip";
@@ -80,6 +85,20 @@ export function routeChange(
     if (row === null || (row !== undefined && !plan.admits(row))) return "skip";
   }
   return needsWhole(change, plan) ? "whole" : "rows";
+}
+
+/**
+ * Whether a change to a table the list reads may change what it shows: any
+ * change to a table read whole, and to one read by column, an insert, a
+ * delete, or an update that may touch one of those columns.
+ */
+export function readChanged(change: Change, plan: ListPlan): boolean {
+  if (!plan.reads.has(change.table)) return false;
+  const columns = plan.readColumns.get(change.table);
+  if (!columns || change.op !== "update" || change.changedFields === null) {
+    return true;
+  }
+  return change.changedFields.some((field) => columns.has(field));
 }
 
 /**
@@ -159,9 +178,20 @@ export function listPlan(
     if (parsedOrderFields.size !== orderFields.size) hasOpaqueOrder = true;
     if (!parsedOrderFields.has("id")) hasOpaqueOrder = true;
   }
+  const tables = new Set<string>();
+  const readColumns = new Map<string, Set<string>>();
+  const whole = new Set<string>();
+  for (const entry of reads) {
+    const [table, column] = entry.split(".") as [string, string | undefined];
+    tables.add(table);
+    if (!column) whole.add(table);
+    else readColumns.set(table, (readColumns.get(table) ?? new Set()).add(column));
+  }
+  for (const table of whole) readColumns.delete(table);
   return {
     tenant,
-    reads: new Set(reads),
+    reads: tables,
+    readColumns,
     hasLimit,
     hasOffset,
     hasOpaqueOrder,

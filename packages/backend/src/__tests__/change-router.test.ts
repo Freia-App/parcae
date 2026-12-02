@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { Change } from "../services/change-bus";
 import {
   listPlan,
+  readChanged,
   routeChange,
   tenantsReached,
   type ListPlan,
@@ -92,5 +93,25 @@ describe("change router", () => {
     const reader = plan({ reads: ["teams"] });
     const teams: Change = { ...change("update", ["members"]), table: "teams" };
     expect(routeChange(teams, reader, idle)).toBe("whole");
+  });
+
+  it("reaches a list that reads a table by column only for a change that may touch one", () => {
+    // The scope reads `patients."userId"` alone.
+    const byColumn = plan({ reads: ["patients.userId"] });
+    const patients = (op: Change["op"], fields: string[] | null): Change => ({
+      ...change(op, fields),
+      table: "patients",
+    });
+    expect(byColumn.reads).toEqual(new Set(["patients"]));
+    expect(readChanged(patients("update", ["name", "updatedAt"]), byColumn)).toBe(false);
+    expect(readChanged(patients("update", ["userId"]), byColumn)).toBe(true);
+    // A new or gone row, or an update naming no columns, may change it.
+    expect(readChanged(patients("insert", []), byColumn)).toBe(true);
+    expect(readChanged(patients("delete", []), byColumn)).toBe(true);
+    expect(readChanged(patients("update", null), byColumn)).toBe(true);
+    // A table also read whole is read whole.
+    const both = plan({ reads: ["patients.userId", "patients"] });
+    expect(readChanged(patients("update", ["name"]), both)).toBe(true);
+    expect(readChanged(patients("update", ["name"]), plan({ reads: ["teams"] }))).toBe(false);
   });
 });

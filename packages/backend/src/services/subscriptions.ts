@@ -45,6 +45,7 @@ import type { Change } from "./change-bus";
 import {
   listPlan,
   routeChange,
+  readChanged,
   tenantsReached,
   type ListPlan,
   type Route,
@@ -871,9 +872,11 @@ export class QuerySubscriptionManager {
       byTenant.set(tenant, (byTenant.get(tenant) ?? 0) + 1);
     }
     const absent: CachedQuery[] = [];
+    const routed = new Set<string>();
     for (const hash of routedHashes(this.typeIndex.get(modelType), change)) {
       const cached = this.queries.get(hash);
       if (!cached) continue;
+      routed.add(hash);
       if (!change) {
         this._scheduleFullReeval(cached);
         continue;
@@ -889,14 +892,18 @@ export class QuerySubscriptionManager {
         change.table,
         (this.tableRevisions.get(change.table) ?? 0) + 1,
       );
-      // A row a list reads that has no tenant may still decide the rows of
-      // any tenant's lists, so it reaches them all.
-      const reach = change.tenants?.length === 0 ? { ...change, tenants: undefined } : change;
+      // A row a list reads that has no tenant (on either side of the
+      // change) may still decide the rows of any tenant's lists, so it
+      // reaches them all.
+      const reach =
+        change.tenants && change.tenants.length > 0 && change.tenants.every(Boolean)
+          ? change
+          : { ...change, tenants: undefined };
       for (const hash of routedHashes(this.readIndex.get(change.table), reach)) {
         const cached = this.queries.get(hash);
-        // A list of the changed model itself was routed above.
-        if (cached && cached.modelType !== modelType) {
-          this._apply(cached, change, this._route(cached, change));
+        // A list routed above for its own row is done.
+        if (cached && !routed.has(hash) && readChanged(change, cached.plan)) {
+          this._apply(cached, change, "whole");
         }
       }
     }

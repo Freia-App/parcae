@@ -3,6 +3,7 @@ import {
   QuerySubscriptionManager,
   parsePositiveInteger,
 } from "../services/subscriptions";
+import type { Change } from "../services/change-bus";
 
 // ─── Mock Data ───────────────────────────────────────────────────────────────
 
@@ -2758,6 +2759,39 @@ describe("QuerySubscriptionManager — a change reaches only the lists it can ch
     });
     await tick();
     expect([inA.calls.find, inB.calls.find, undeclared.calls.find]).toEqual([4, 3, 1]);
+
+    // Nor one whose tenant is empty.
+    manager.onModelChange("team", {
+      table: "teams",
+      op: "update",
+      id: "t3",
+      changedFields: ["members"],
+      tenants: [""],
+    });
+    await tick();
+    expect([inA.calls.find, inB.calls.find, undeclared.calls.find]).toEqual([5, 4, 1]);
+  });
+
+  it("a list that reads a table by column re-runs only for a change that may touch it", async () => {
+    // Staff files read `patients."userId"` alone; a patient's other edits
+    // leave the list as it is.
+    const files = createTrackedQuerySource("file", [row("f1", { org: "a" })], { sql: "files" });
+    await manager.subscribe({ socketId: "f1", query: files.query, tenant: "a", reads: ["patients.userId"] });
+    const patient = (changedFields: string[]): Change => ({
+      table: "patients",
+      op: "update",
+      id: "p1",
+      changedFields,
+      tenants: ["a"],
+    });
+
+    manager.onModelChange("patient", patient(["name", "updatedAt"]));
+    await tick();
+    expect(files.calls.find).toBe(1);
+
+    manager.onModelChange("patient", patient(["userId"]));
+    await tick();
+    expect(files.calls.find).toBe(2);
   });
 
   it("a list whose scope reads its own table re-runs once for a change to it", async () => {
@@ -2775,8 +2809,18 @@ describe("QuerySubscriptionManager — a change reaches only the lists it can ch
       tenants: ["a"],
     });
     await tick();
-
     expect(recipes.calls.find).toBe(2);
+
+    // A row of it with no tenant reaches the list through what it reads.
+    manager.onModelChange("recipe", {
+      table: "recipes",
+      op: "update",
+      id: "r8",
+      changedFields: ["browsable"],
+      tenants: [],
+    });
+    await tick();
+    expect(recipes.calls.find).toBe(3);
   });
 
   it("a change to a table the model's sanitize reads re-runs its lists", async () => {
