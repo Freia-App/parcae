@@ -54,6 +54,12 @@ export interface Change {
   id: string;
   /** Null means the publisher predates field-aware notifications. */
   changedFields: string[] | null;
+  /**
+   * The tenants the row belonged to before and after the write. Absent when
+   * the notification does not say (a table with no tenant column, or a
+   * trigger installed before tenants), which reaches every list.
+   */
+  tenants?: string[];
 }
 
 export type ChangeListener = (change: Change) => void;
@@ -502,12 +508,24 @@ export class ChangeBus {
             ),
           )
         : null;
-      return {
+      const change: Change = {
         table: parsed.table,
         op: parsed.op,
         id: parsed.id,
         changedFields,
       };
+      if ('tenant' in parsed || 'oldTenant' in parsed) {
+        const tenants: string[] = [];
+        if (typeof parsed.tenant === 'string') tenants.push(parsed.tenant);
+        if (
+          typeof parsed.oldTenant === 'string' &&
+          parsed.oldTenant !== parsed.tenant
+        ) {
+          tenants.push(parsed.oldTenant);
+        }
+        change.tenants = tenants;
+      }
+      return change;
     } catch {
       return null;
     }

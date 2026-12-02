@@ -117,6 +117,9 @@ function createTrackedQuerySource(
     adapter?: any;
     sql?: string;
     realtime?: { probeInserts?: boolean };
+    /** Holds the nth find after it has read its rows, until the promise settles. */
+    holdFind?: (n: number) => Promise<void> | undefined;
+    schema?: Record<string, unknown>;
   } = {},
 ) {
   let currentResults = initialResults;
@@ -131,7 +134,11 @@ function createTrackedQuerySource(
   const makeChain = (id: string | string[] | null = null): any => {
     const chain: any = {
       __adapter: options.adapter,
-      __modelClass: { type: modelType, realtime: options.realtime },
+      __modelClass: {
+        type: modelType,
+        realtime: options.realtime,
+        __schema: options.schema ?? TRACKED_SCHEMA,
+      },
       __modelType: modelType,
       clearLimit: () => chain,
       clone: () => makeChain(id),
@@ -143,7 +150,9 @@ function createTrackedQuerySource(
       }),
       find: async () => {
         calls.find++;
-        return currentResults.map(wrap);
+        const results = currentResults;
+        await options.holdFind?.(calls.find);
+        return results.map(wrap);
       },
       first: async () => {
         calls.first.push(id);
@@ -182,6 +191,14 @@ function createTrackedQuerySource(
     },
   };
 }
+
+// The columns the tracked lists filter on, as a model would declare them.
+const TRACKED_SCHEMA = {
+  org: "string",
+  patient: { kind: "ref", target: {} },
+  status: "string",
+  thread: "string",
+};
 
 // A model whose read scope reads only the row, so inserts are probed.
 const PROBE_INSERTS = { realtime: { probeInserts: true } };
@@ -2255,6 +2272,543 @@ describe("QuerySubscriptionManager — Date safety on re-eval clone (DOL-1047)",
     // matches the contract `jsonClone` (now `dateSafeClone`) gives.
     expect(sub.items[0]!.updatedAt).toBe("2024-01-01T00:00:00.000Z");
     expect(typeof sub.items[0]!.updatedAt).toBe("string");
+  });
+});
+
+describe("QuerySubscriptionManager — a change reaches only the lists it can change", () => {
+  let emitted: Array<{ socketId: string; event: string; data: any }>;
+  let manager: QuerySubscriptionManager;
+
+  beforeEach(() => {
+    emitted = [];
+    manager = new QuerySubscriptionManager(
+      (socketId, event, data) => {
+        emitted.push({ socketId, event, data });
+      },
+      { debounceMs: 0, maxWaitMs: 0 },
+    );
+  });
+
+  /** The stored rows `readRowOnWrite` answers from, and every id it was asked for. */
+  function storedRows(rows: Record<string, Record<string, unknown>>) {
+    const asked: string[] = [];
+    return {
+      asked,
+      rows,
+      adapter: {
+        readRowOnWrite: async (_type: string, id: string) => {
+          asked.push(id);
+          return rows[id] ?? null;
+        },
+      },
+    };
+  }
+
+  const opsTo = (socketId: string) =>
+    emitted
+      .filter((entry) => entry.socketId === socketId)
+      .flatMap((entry) => entry.data.ops);
+
+  it("a change to one tenant's row reads nothing for a list pinned to another tenant", async () => {
+    const stored = storedRows({ t1: { id: "t1", org: "a", title: "new" } });
+    const inA = createTrackedQuerySource("task", [row("t1", { org: "a", title: "old" })], {
+      adapter: stored.adapter,
+      sql: "SELECT * FROM tasks WHERE org = 'a'",
+    });
+    const inB = createTrackedQuerySource("task", [row("t7", { org: "b" })], {
+      adapter: stored.adapter,
+      sql: "SELECT * FROM tasks WHERE org = 'b'",
+    });
+    await manager.subscribe({ socketId: "a1", query: inA.query, tenant: "a" });
+    await manager.subscribe({ socketId: "b1", query: inB.query, tenant: "b" });
+    inA.setResults([row("t1", { org: "a", title: "new" })]);
+
+    manager.onModelChange("task", {
+      table: "tasks",
+      op: "update",
+      id: "t1",
+      changedFields: ["title"],
+      tenants: ["a"],
+    });
+    manager.onModelChange("task", {
+      table: "tasks",
+      op: "insert",
+      id: "t2",
+      changedFields: [],
+      tenants: ["a"],
+    });
+    await tick();
+
+    expect(inB.calls).toEqual({ find: 1, first: [] });
+    expect(opsTo("a1")).toEqual([
+      {
+        op: "update",
+        id: "t1",
+        patch: [{ op: "replace", path: "/title", value: "new" }],
+      },
+    ]);
+    expect(opsTo("b1")).toEqual([]);
+  });
+
+  it("a row moved to another tenant leaves the old tenant's list and joins the new one's", async () => {
+    const stored = storedRows({ r1: { id: "r1", org: "b" } });
+    const inA = createTrackedQuerySource("inbound-result", [row("r1", { org: "a" })], {
+      adapter: stored.adapter,
+      sql: "SELECT * FROM inbound-results WHERE org = 'a'",
+    });
+    const inB = createTrackedQuerySource("inbound-result", [], {
+      adapter: stored.adapter,
+      sql: "SELECT * FROM inbound-results WHERE org = 'b'",
+    });
+    await manager.subscribe({ socketId: "a1", query: inA.query, tenant: "a" });
+    await manager.subscribe({ socketId: "b1", query: inB.query, tenant: "b" });
+    inA.setResults([]);
+    inB.setResults([row("r1", { org: "b" })]);
+
+    manager.onModelChange("inbound-result", {
+      table: "inbound-results",
+      op: "update",
+      id: "r1",
+      changedFields: ["org"],
+      tenants: ["b", "a"],
+    });
+    await tick();
+
+    expect(opsTo("a1")).toEqual([{ op: "remove", id: "r1" }]);
+    expect(opsTo("b1")).toEqual([
+      { op: "add", id: "r1", data: { id: "r1", org: "b" } },
+    ]);
+  });
+
+  it("a list pinned to no tenant hears every tenant, and a change that names none reaches every list", async () => {
+    const stored = storedRows({
+      t3: { id: "t3", org: "b" },
+      t4: { id: "t4", org: "b" },
+    });
+    const staff = createTrackedQuerySource("task", [], {
+      adapter: stored.adapter,
+      sql: "SELECT * FROM tasks",
+    });
+    const inA = createTrackedQuerySource("task", [], {
+      adapter: stored.adapter,
+      sql: "SELECT * FROM tasks WHERE org = 'a'",
+    });
+    await manager.subscribe({ socketId: "staff", query: staff.query });
+    await manager.subscribe({ socketId: "a1", query: inA.query, tenant: "a" });
+
+    manager.onModelChange("task", {
+      table: "tasks",
+      op: "insert",
+      id: "t3",
+      changedFields: [],
+      tenants: ["b"],
+    });
+    await tick();
+    expect({ staff: staff.calls.find, inA: inA.calls.find }).toEqual({
+      staff: 2,
+      inA: 1,
+    });
+
+    // A trigger from before tenants, or a table with no tenant column.
+    manager.onModelChange("task", {
+      table: "tasks",
+      op: "insert",
+      id: "t4",
+      changedFields: [],
+    });
+    await tick();
+    expect({ staff: staff.calls.find, inA: inA.calls.find }).toEqual({
+      staff: 3,
+      inA: 2,
+    });
+  });
+
+  it("one read of a changed row serves every list, and a list whose own steps reject it is not read", async () => {
+    const stored = storedRows({
+      t9: { id: "t9", patient: "p3", status: "open" },
+      t1: { id: "t1", patient: "p1", status: "done" },
+    });
+    const list = (sql: string) =>
+      createTrackedQuerySource("task", [], { adapter: stored.adapter, sql });
+    const forP1 = list("p1");
+    const forP2 = list("p2");
+    const open = list("open");
+    await manager.subscribe({
+      socketId: "s1",
+      query: forP1.query,
+      tenant: "a",
+      steps: [{ method: "where", args: ["patient", "p1"] }],
+    });
+    await manager.subscribe({
+      socketId: "s2",
+      query: forP2.query,
+      tenant: "a",
+      steps: [{ method: "where", args: ["patient", "p2"] }],
+    });
+    await manager.subscribe({
+      socketId: "s3",
+      query: open.query,
+      tenant: "a",
+      steps: [{ method: "whereIn", args: ["status", ["open", "waiting"]] }],
+    });
+
+    // Another patient's new task, still open.
+    manager.onModelChange("task", {
+      table: "tasks",
+      op: "insert",
+      id: "t9",
+      changedFields: [],
+    });
+    await tick();
+    expect(stored.asked).toEqual(["t9"]);
+    expect([forP1.calls, forP2.calls, open.calls]).toEqual([
+      { find: 1, first: [] },
+      { find: 1, first: [] },
+      { find: 2, first: [] },
+    ]);
+
+    // Patient 1's task closed: only patient 1's list could show it now.
+    manager.onModelChange("task", {
+      table: "tasks",
+      op: "update",
+      id: "t1",
+      changedFields: ["status"],
+    });
+    // Gone before anyone held it: nothing to read.
+    manager.onModelChange("task", {
+      table: "tasks",
+      op: "delete",
+      id: "t8",
+      changedFields: [],
+    });
+    await tick();
+    expect(stored.asked).toEqual(["t9", "t1"]);
+    expect([forP1.calls, forP2.calls, open.calls]).toEqual([
+      { find: 1, first: ["t1"] },
+      { find: 1, first: [] },
+      { find: 2, first: [] },
+    ]);
+  });
+
+  it("a list holding a row its own steps now reject drops it", async () => {
+    const stored = storedRows({ t1: { id: "t1", status: "done" } });
+    const open = createTrackedQuerySource("task", [row("t1", { status: "open" })], {
+      adapter: stored.adapter,
+      sql: "open",
+    });
+    await manager.subscribe({
+      socketId: "s1",
+      query: open.query,
+      tenant: "a",
+      steps: [{ method: "where", args: ["status", "open"] }],
+    });
+    open.setResults([]);
+
+    manager.onModelChange("task", {
+      table: "tasks",
+      op: "update",
+      id: "t1",
+      changedFields: ["status"],
+    });
+    await tick();
+
+    expect(opsTo("s1")).toEqual([{ op: "remove", id: "t1" }]);
+  });
+
+  it("a later page re-runs when a row it never held changes, since that row may have left an earlier page", async () => {
+    const stored = storedRows({ t5: { id: "t5", status: "done" } });
+    const page2 = createTrackedQuerySource("task", [row("t30", { status: "open" })], {
+      adapter: stored.adapter,
+      sql: "open, page 2",
+    });
+    await manager.subscribe({
+      socketId: "s1",
+      query: page2.query,
+      tenant: "a",
+      steps: [
+        { method: "where", args: ["status", "open"] },
+        { method: "orderBy", args: ["createdAt", "desc"] },
+        { method: "offset", args: [25] },
+      ],
+    });
+    page2.setResults([row("t31", { status: "open" })]);
+
+    manager.onModelChange("task", {
+      table: "tasks",
+      op: "update",
+      id: "t5",
+      changedFields: ["status"],
+    });
+    await tick();
+
+    expect(stored.asked).toEqual([]);
+    expect(page2.calls.find).toBe(2);
+  });
+
+  it("a list's steps rule out only what Postgres would compare the same way", async () => {
+    const stored = storedRows({
+      r1: {
+        id: "r1",
+        patient: null,
+        value: "positive",
+        pageFrom: "1.0",
+        deletedAt: new Date(0),
+      },
+    });
+    const schema = {
+      patient: { kind: "ref", target: {} },
+      value: "json",
+      pageFrom: "number",
+      deletedAt: "datetime",
+    };
+    const lists = {
+      // Every table's id, which the model's schema leaves out.
+      byId: [{ method: "where", args: ["id", "r9"] }],
+      someIds: [{ method: "whereIn", args: ["id", ["r8", "r9"]] }],
+      notDeleted: [{ method: "where", args: [{ deletedAt: null }] }],
+      // A stored NULL equals no patient.
+      patient: [{ method: "where", args: ["patient", "p1"] }],
+      // A json string is compared as json text by Postgres.
+      json: [{ method: "where", args: ["value", '"positive"'] }],
+      // A numeric column reads back as text; 1 = '1.0' in Postgres.
+      numeric: [{ method: "where", args: ["pageFrom", 1] }],
+      numericText: [{ method: "where", args: ["pageFrom", "1"] }],
+    };
+    const sources = Object.fromEntries(
+      Object.keys(lists).map((name) => [
+        name,
+        createTrackedQuerySource("inbound-result", [], {
+          adapter: stored.adapter,
+          sql: name,
+          schema,
+        }),
+      ]),
+    );
+    for (const [name, steps] of Object.entries(lists)) {
+      await manager.subscribe({
+        socketId: name,
+        query: sources[name]!.query,
+        tenant: "a",
+        steps,
+      });
+    }
+
+    manager.onModelChange("inbound-result", {
+      table: "inbound-results",
+      op: "insert",
+      id: "r1",
+      changedFields: [],
+    });
+    await tick();
+
+    expect(stored.asked).toEqual(["r1"]);
+    expect(
+      Object.fromEntries(
+        Object.entries(sources).map(([name, source]) => [name, source.calls.find]),
+      ),
+    ).toEqual({
+      byId: 1,
+      someIds: 1,
+      notDeleted: 1,
+      patient: 1,
+      json: 2,
+      numeric: 2,
+      numericText: 2,
+    });
+  });
+
+  it("a list with an orWhere is never ruled out in memory", async () => {
+    const stored = storedRows({ t2: { id: "t2", status: "waiting" } });
+    const list = createTrackedQuerySource("task", [], {
+      adapter: stored.adapter,
+      sql: "open or waiting",
+    });
+    await manager.subscribe({
+      socketId: "s1",
+      query: list.query,
+      tenant: "a",
+      steps: [
+        { method: "where", args: ["status", "open"] },
+        { method: "orWhere", args: ["status", "waiting"] },
+      ],
+    });
+    list.setResults([row("t2", { status: "waiting" })]);
+
+    manager.onModelChange("task", {
+      table: "tasks",
+      op: "insert",
+      id: "t2",
+      changedFields: [],
+    });
+    await tick();
+
+    expect(opsTo("s1")).toEqual([
+      { op: "add", id: "t2", data: { id: "t2", status: "waiting" } },
+    ]);
+  });
+
+  it("a list mid re-run hears a change its steps reject, since the re-run may have read the row before it", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const stored = storedRows({ t1: { id: "t1", patient: "p1" } });
+    const forP1 = createTrackedQuerySource("task", [], {
+      adapter: stored.adapter,
+      sql: "p1",
+      holdFind: (n) => (n === 2 ? gate : undefined),
+    });
+    await manager.subscribe({
+      socketId: "s1",
+      query: forP1.query,
+      tenant: "a",
+      steps: [{ method: "where", args: ["patient", "p1"] }],
+    });
+
+    // The re-run for the new task reads it as patient 1's, then waits.
+    forP1.setResults([row("t1", { patient: "p1" })]);
+    manager.onModelChange("task", {
+      table: "tasks",
+      op: "insert",
+      id: "t1",
+      changedFields: [],
+    });
+    await tick();
+
+    // The task moves to patient 2 before that re-run lands.
+    stored.rows.t1 = { id: "t1", patient: "p2" };
+    forP1.setResults([]);
+    manager.onModelChange("task", {
+      table: "tasks",
+      op: "update",
+      id: "t1",
+      changedFields: ["patient"],
+    });
+    await tick();
+    release();
+    await tick();
+    await tick();
+
+    expect(opsTo("s1").at(-1)).toEqual({ op: "remove", id: "t1" });
+  });
+
+  it("a list that declares no tenant re-runs for a row its steps reject, since its scope may read another table", async () => {
+    // A staff member who left the clinic keeps a thread open; the next
+    // message anywhere re-applies the scope that now hides the thread.
+    const stored = storedRows({ m2: { id: "m2", thread: "everyone" } });
+    const thread = createTrackedQuerySource("staff-message", [row("m1", { thread: "duo" })], {
+      adapter: stored.adapter,
+      sql: "duo",
+    });
+    await manager.subscribe({
+      socketId: "s1",
+      query: thread.query,
+      steps: [{ method: "where", args: ["thread", "duo"] }],
+    });
+    thread.setResults([]);
+
+    manager.onModelChange("staff-message", {
+      table: "staff-messages",
+      op: "insert",
+      id: "m2",
+      changedFields: [],
+    });
+    await tick();
+
+    expect(stored.asked).toEqual([]);
+    expect(opsTo("s1")).toEqual([{ op: "remove", id: "m1" }]);
+  });
+
+  it("a list opening while another tenant's row changes reads once, and twice for its own tenant's", async () => {
+    const opening = (title: (n: number) => string) => {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let finds = 0;
+      const query: any = {
+        __modelType: "task",
+        exec: () => ({ toSQL: () => ({ sql: `opening ${Math.random()}`, bindings: [] }) }),
+        clone: () => query,
+        find: async () => {
+          const n = ++finds;
+          const result = row("t1", { title: title(n) });
+          if (n === 1) await gate;
+          return [{ sanitize: () => result }];
+        },
+      };
+      return { query, release: () => release(), finds: () => finds };
+    };
+
+    const quiet = opening(() => "steady");
+    const subscribing = manager.subscribe({ socketId: "b1", query: quiet.query, tenant: "b" });
+    await Promise.resolve();
+    manager.onModelChange("task", {
+      table: "tasks",
+      op: "update",
+      id: "t9",
+      changedFields: ["title"],
+      tenants: ["a"],
+    });
+    // A row filed from the tenant-less triage queue to another tenant.
+    manager.onModelChange("task", {
+      table: "tasks",
+      op: "update",
+      id: "t8",
+      changedFields: ["org"],
+      tenants: ["a", ""],
+    });
+    quiet.release();
+    await expect(subscribing).resolves.toMatchObject({ items: [row("t1", { title: "steady" })] });
+    expect(quiet.finds()).toBe(1);
+
+    const busy = opening((n) => (n === 1 ? "before" : "after"));
+    const subscribingBusy = manager.subscribe({ socketId: "b2", query: busy.query, tenant: "b" });
+    await Promise.resolve();
+    manager.onModelChange("task", {
+      table: "tasks",
+      op: "update",
+      id: "t1",
+      changedFields: ["title"],
+      tenants: ["b"],
+    });
+    busy.release();
+    await expect(subscribingBusy).resolves.toMatchObject({ items: [row("t1", { title: "after" })] });
+    expect(busy.finds()).toBe(2);
+  });
+
+  it("a row the read cannot reach is checked by every list's own scoped read", async () => {
+    const lists = ["p1", "p2"].map((patient) =>
+      createTrackedQuerySource("task", [], {
+        adapter: {
+          readRowOnWrite: async () => {
+            throw new Error("connection reset");
+          },
+        },
+        sql: patient,
+      }),
+    );
+    for (const [i, list] of lists.entries()) {
+      await manager.subscribe({
+        socketId: `s${i}`,
+        query: list.query,
+        tenant: "a",
+        steps: [{ method: "where", args: ["patient", `p${i + 1}`] }],
+      });
+    }
+
+    manager.onModelChange("task", {
+      table: "tasks",
+      op: "update",
+      id: "t5",
+      changedFields: ["status"],
+    });
+    await tick();
+
+    expect(lists.map((list) => list.calls)).toEqual([
+      { find: 1, first: ["t5"] },
+      { find: 1, first: ["t5"] },
+    ]);
   });
 });
 

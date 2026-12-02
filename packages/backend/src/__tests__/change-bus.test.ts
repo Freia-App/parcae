@@ -221,6 +221,35 @@ describe('ChangeBus', () => {
     await bus.stop();
   });
 
+  it('reads the tenants a row had before and after, and none where the payload names none', async () => {
+    const changes: Change[] = [];
+    const bus = new ChangeBus({ url: 'postgres://unused' });
+    bus.on((change) => changes.push(change));
+    await bus.start();
+
+    for (const payload of [
+      { table: 'tasks', op: 'update', id: 't1', tenant: 'b', oldTenant: 'a' },
+      { table: 'tasks', op: 'insert', id: 't2', tenant: 'a', oldTenant: null },
+      { table: 'tasks', op: 'update', id: 't3', tenant: 'a', oldTenant: 'a' },
+      { table: 'tasks', op: 'update', id: 't4', tenant: null, oldTenant: null },
+      { table: 'users', op: 'update', id: 'u1' },
+    ]) {
+      pg.clients[0]!.emit('notification', {
+        channel: PARCAE_CHANNEL,
+        payload: JSON.stringify(payload),
+      });
+    }
+
+    expect(changes.map((change) => change.tenants)).toEqual([
+      ['b', 'a'],
+      ['a'],
+      ['a'],
+      [],
+      undefined,
+    ]);
+    await bus.stop();
+  });
+
   it('ignores malformed notifications and isolates listener errors', async () => {
     const received: Change[] = [];
     const bus = new ChangeBus({ url: 'postgres://unused' });

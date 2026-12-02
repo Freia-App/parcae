@@ -51,7 +51,9 @@ export {
   CHAINABLE_METHODS,
   extractExpandFields,
   orderEmissionDisabled,
+  pinTenant,
   stripExpandSteps,
+  tenantPinOf,
 } from "./adapters/types";
 export type {
   ModelAdapter,
