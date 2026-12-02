@@ -210,27 +210,6 @@ describe("a list's answer to a screen", () => {
     expect(answer()[0]!.items).toEqual([{ id: "r1", title: "new" }]);
   });
 
-  it("a reconnect's total moves with the rows it answers with", async () => {
-    const resync = reconnect();
-    await resync.secondListReading;
-    resync.thingRows.current = [
-      ...resync.thingRows.current,
-      { id: "r2", title: "added" },
-    ];
-    resync.manager.onModelChange("thing", {
-      table: "things",
-      op: "insert",
-      id: "r2",
-      changedFields: null,
-    });
-    await until(() => resync.frames.some((frame) => frame.socketId === "screen"));
-    resync.openSecondList();
-
-    const [things] = (await resync.answer)();
-    expect(things!.items).toHaveLength(2);
-    expect(things!.totalCount).toBe(2);
-  });
-
   it("a total counted with a row the list had not read yet counts it once", async () => {
     const rows = { current: [{ id: "r1", title: "a" }] };
     const things = list("thing", rows);
@@ -291,5 +270,36 @@ describe("a list's answer to a screen", () => {
     const loaded = await load("screen");
 
     expect(loaded.answer()).toMatchObject({ totalCount: 4 });
+  });
+
+  it("a held list not yet re-read after rows left it keeps the total counted for it", async () => {
+    const rows = {
+      current: [
+        { id: "r1", title: "a" },
+        { id: "r2", title: "b" },
+        { id: "r3", title: "c" },
+      ],
+    };
+    const things = list("thing", rows, 25);
+    const manager = new QuerySubscriptionManager(() => {}, {
+      debounceMs: 0,
+      maxWaitMs: 0,
+    });
+    const adapter = { ...things.adapter, subscriptions: manager } as any;
+    const load = (socketId: string) =>
+      runQuerySubscription({
+        prep: prep(things.query) as any,
+        socketId,
+        user: null,
+        adapter,
+        isSessionCurrent: () => true,
+      });
+    await load("other");
+    // Deleted, its notice not here yet: the held list still has three rows.
+    rows.current = [{ id: "r1", title: "a" }];
+
+    const loaded = await load("screen");
+
+    expect(loaded.answer()).toMatchObject({ totalCount: 1 });
   });
 });

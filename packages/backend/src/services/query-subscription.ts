@@ -257,9 +257,9 @@ export interface RunQuerySubscriptionResult {
   /** Subscription cache hash — the client subscribes to `query:${hash}`. */
   hash: string;
   /**
-   * The sanitised, expand-hydrated rows and their filter-matched total
-   * (without limit/offset), read when called: call it as the reply goes
-   * out, so a frame the socket was sent before is in them.
+   * The sanitised, expand-hydrated rows, read when called, and their
+   * filter-matched total (without limit/offset) as counted: call it as the
+   * reply goes out, so a frame the socket was sent before is in the rows.
    */
   answer(): { items: any[]; totalCount: number };
 }

@@ -190,13 +190,13 @@ export interface ListAnswer {
 export interface SubscribeResult extends ListAnswer {
   hash: string;
   /**
-   * The list's rows and total as of the call. Call it as the reply goes
-   * out: a frame the socket was sent before is in them, and every later
-   * one reaches the socket after the reply. `items` were read earlier and
-   * would put an older copy back over such a frame. A client applies the
-   * reply before a later frame only when each message is its own task, as
-   * a browser's or React Native's WebSocket delivers it; long polling
-   * delivers a batch in one.
+   * The list's rows as of the call, with its total as counted. Call it
+   * as the reply goes out: a frame the socket was sent before is in the
+   * rows, and every later one reaches the socket after the reply. `items`
+   * were read earlier and would put an older copy back over such a frame.
+   * A client applies the reply before a later frame only when each message
+   * is its own task, as a browser's or React Native's WebSocket delivers
+   * it; long polling delivers a batch in one.
    */
   answer(): ListAnswer;
 }
@@ -754,9 +754,8 @@ export class QuerySubscriptionManager {
 
   /**
    * The rows `socketId` holds in `cached` as of now, none unless it
-   * subscribes, and the total counted for them, at least as many as it
-   * sends: neither the rows nor a later frame tells how far the count and
-   * the rows are apart.
+   * subscribes, with the total as counted: the rows cannot tell whether
+   * the count is older or newer than they are.
    */
   private _answer(
     socketId: string,
@@ -765,11 +764,7 @@ export class QuerySubscriptionManager {
   ): ListAnswer {
     if (!cached.subscribers.has(socketId)) return { items: [] };
     const items = [...cached.result.values()];
-    if (counted === undefined) return { items };
-    return {
-      items,
-      totalCount: Math.max(items.length, counted),
-    };
+    return counted === undefined ? { items } : { items, totalCount: counted };
   }
 
   private async _createCached(opts: {
