@@ -889,7 +889,10 @@ export class QuerySubscriptionManager {
         change.table,
         (this.tableRevisions.get(change.table) ?? 0) + 1,
       );
-      for (const hash of routedHashes(this.readIndex.get(change.table), change)) {
+      // A row a list reads that has no tenant may still decide the rows of
+      // any tenant's lists, so it reaches them all.
+      const reach = change.tenants?.length === 0 ? { ...change, tenants: undefined } : change;
+      for (const hash of routedHashes(this.readIndex.get(change.table), reach)) {
         const cached = this.queries.get(hash);
         // A list of the changed model itself was routed above.
         if (cached && cached.modelType !== modelType) {

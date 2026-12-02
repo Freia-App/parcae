@@ -2746,6 +2746,18 @@ describe("QuerySubscriptionManager — a change reaches only the lists it can ch
     });
     await tick();
     expect([inA.calls.find, inB.calls.find, undeclared.calls.find]).toEqual([3, 2, 1]);
+
+    // Nor does a row of it that has no tenant: it may still decide any
+    // tenant's rows.
+    manager.onModelChange("team", {
+      table: "teams",
+      op: "update",
+      id: "t2",
+      changedFields: ["members"],
+      tenants: [],
+    });
+    await tick();
+    expect([inA.calls.find, inB.calls.find, undeclared.calls.find]).toEqual([4, 3, 1]);
   });
 
   it("a list whose scope reads its own table re-runs once for a change to it", async () => {
