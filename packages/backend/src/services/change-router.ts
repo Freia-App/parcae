@@ -98,7 +98,9 @@ export function readChanged(change: Change, plan: ListPlan): boolean {
   if (!columns || change.op !== "update" || change.changedFields === null) {
     return true;
   }
-  return change.changedFields.some((field) => columns.has(field));
+  return change.changedFields.some(
+    (field) => field === "id" || columns.has(field),
+  );
 }
 
 /**

@@ -55,9 +55,10 @@ export interface Change {
   /** Null means the publisher predates field-aware notifications. */
   changedFields: string[] | null;
   /**
-   * The tenants the row belonged to before and after the write. Absent when
-   * the notification does not say (a table with no tenant column, or a
-   * trigger installed before tenants), which reaches every list.
+   * The tenants the row belonged to before and after the write, with ''
+   * for the side of an update that had none. Absent when the notification
+   * does not say (a table with no tenant column, or a trigger installed
+   * before tenants), which reaches every list.
    */
   tenants?: string[];
 }
@@ -522,6 +523,15 @@ export class ChangeBus {
           parsed.oldTenant !== parsed.tenant
         ) {
           tenants.push(parsed.oldTenant);
+        }
+        // An update between no tenant and one: '' stands for the side with
+        // none, which a list reading the table may depend on in any tenant.
+        if (
+          parsed.op === 'update' &&
+          (typeof parsed.tenant === 'string') !==
+            (typeof parsed.oldTenant === 'string')
+        ) {
+          tenants.push('');
         }
         change.tenants = tenants;
       }

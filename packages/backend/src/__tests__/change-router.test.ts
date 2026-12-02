@@ -105,6 +105,7 @@ describe("change router", () => {
     expect(byColumn.reads).toEqual(new Set(["patients"]));
     expect(readChanged(patients("update", ["name", "updatedAt"]), byColumn)).toBe(false);
     expect(readChanged(patients("update", ["userId"]), byColumn)).toBe(true);
+    expect(readChanged(patients("update", ["id"]), byColumn)).toBe(true);
     // A new or gone row, or an update naming no columns, may change it.
     expect(readChanged(patients("insert", []), byColumn)).toBe(true);
     expect(readChanged(patients("delete", []), byColumn)).toBe(true);
