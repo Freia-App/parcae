@@ -103,6 +103,17 @@ describe("prepareClientQuery sort tie-break", () => {
     ).toEqual([["id", "desc"], ["user", "asc"]]);
     expect(orders([{ method: "where", args: [{ project: "p1" }] }])).toEqual([]);
   });
+
+  it("leaves a query already at the step cap as it is, so it is not refused", () => {
+    const steps = [
+      ...Array.from({ length: 99 }, (_, i) => ({
+        method: "where",
+        args: [{ project: `p${i}` }],
+      })),
+      { method: "orderBy", args: ["user", "desc"] },
+    ];
+    expect(prepared(steps).steps).toHaveLength(100);
+  });
 });
 
 describe("prepareClientQuery selected columns", () => {

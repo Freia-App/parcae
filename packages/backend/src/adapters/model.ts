@@ -1066,7 +1066,7 @@ export class BackendAdapter implements ModelAdapter {
   ]);
 
   /** Cap on client-sent __query steps: bounds replay work per request. */
-  private static MAX_CLIENT_STEPS = 100;
+  static readonly MAX_CLIENT_STEPS = 100;
 
   /** Cap on whereIn / whereNotIn value arrays: bounds SQL size. */
   private static MAX_CLIENT_IN_VALUES = 10_000;

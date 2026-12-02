@@ -59,7 +59,7 @@ import {
   tablesReadBy,
   tenantPinOf,
 } from "@parcae/model";
-import type { BackendAdapter } from "../adapters/model";
+import { BackendAdapter } from "../adapters/model";
 import { ClientError } from "../helpers";
 import { deniedFields } from "./field-policy";
 import {
@@ -153,9 +153,11 @@ function ensureIdSelected(steps: any[]): any[] {
  * rows that tie keep one order and a change to a row that does not touch
  * the sort is placed without re-reading the list (`change-router`). A
  * sort the list plan cannot read (knex's spec list, a search's rank) is
- * left as it is, and so is a list with no sort.
+ * left as it is, and so is a list with no sort or one already at the step
+ * cap, which one more step would have refused.
  */
 function endSortWithId(steps: any[]): any[] {
+  if (steps.length >= BackendAdapter.MAX_CLIENT_STEPS) return steps;
   const sorts = steps.filter(
     (s) => s?.method === "orderBy" && s.args?.[0] !== false,
   );
