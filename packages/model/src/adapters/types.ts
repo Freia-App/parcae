@@ -175,9 +175,9 @@ const TENANT_PIN = Symbol.for("parcae.scope.tenant");
 /**
  * Declares that a read scope's modifier keeps every row to one tenant: the
  * app's tenant column (`createApp({ tenantColumn })`) equals `tenant` as a
- * condition of the whole scope, and every other condition reads the row
- * itself, no other table. Realtime then re-checks a list of this scope only
- * for changes to that tenant's rows, and rules it out on the list's own
+ * condition of the whole scope, and any other table a condition reads is
+ * declared with `readsTables`. Realtime then re-checks a list of this scope
+ * only for changes to that tenant's rows, and rules it out on the list's own
  * steps after one read of a changed row. A declaration the modifier does
  * not keep leaves a list blind to changes in rows it shows, so build it in
  * the same call that writes the condition.

@@ -370,23 +370,19 @@ function stripVolatilePatchOps(patch: Operation[]): Operation[] {
  *
  * `reads` names the tables the model's `sanitize()` reads besides the row.
  */
-function realtimeOverridesFor(query: QueryChain<any>): {
+interface RealtimeOverrides {
   debounceMs?: number;
   maxWaitMs?: number;
   reads?: readonly string[];
-} {
+}
+
+function realtimeOverridesFor(query: QueryChain<any>): RealtimeOverrides {
   const modelClass = query.__modelClass as
-    | {
-        realtime?: {
-          debounceMs?: number;
-          maxWaitMs?: number;
-          reads?: readonly string[];
-        };
-      }
+    | { realtime?: RealtimeOverrides }
     | undefined;
   const realtime = modelClass?.realtime;
   if (!realtime || typeof realtime !== "object") return {};
-  const out: { debounceMs?: number; maxWaitMs?: number; reads?: readonly string[] } = {};
+  const out: RealtimeOverrides = {};
   if (typeof realtime.debounceMs === "number") out.debounceMs = realtime.debounceMs;
   if (typeof realtime.maxWaitMs === "number") out.maxWaitMs = realtime.maxWaitMs;
   if (Array.isArray(realtime.reads)) out.reads = realtime.reads;
@@ -433,7 +429,10 @@ function* routedHashes(
     for (const bucket of byTenant.values()) yield* bucket;
     return;
   }
-  for (const tenant of tenants) yield* byTenant.get(tenant) ?? [];
+  for (const tenant of tenants) {
+    const bucket = byTenant.get(tenant);
+    if (bucket) yield* bucket;
+  }
 }
 
 function ordersEqual(a: string[], b: string[]): boolean {
@@ -481,12 +480,15 @@ export class QuerySubscriptionManager {
   private socketGenerations = new Map<string, number>();
   private pendingSockets = new Map<string, number>();
   /** Cached query hashes by model, then by the tenant they are pinned to (null: any). */
-  private typeIndex = new Map<string, Map<string | null, Set<string>>>();
+  private typeIndex: TenantIndex = new Map();
   private changeRevisions = new Map<string, number>();
   /** Changes by model and the tenant they named (null: a change that named none). */
   private tenantRevisions = new Map<string, Map<string | null, number>>();
-  /** Cached query hashes by a table their scope reads, then by tenant (null: any). */
-  private readIndex = new Map<string, Map<string | null, Set<string>>>();
+  /**
+   * Cached query hashes by a table their scope or their model's `sanitize()`
+   * reads, then by tenant (null: any).
+   */
+  private readIndex: TenantIndex = new Map();
   /** Changes by table, for a list opening while a table it reads changes. */
   private tableRevisions = new Map<string, number>();
   private refreshRevision = 0;
@@ -869,7 +871,7 @@ export class QuerySubscriptionManager {
       byTenant.set(tenant, (byTenant.get(tenant) ?? 0) + 1);
     }
     const absent: CachedQuery[] = [];
-    for (const hash of this._routedHashes(modelType, change)) {
+    for (const hash of routedHashes(this.typeIndex.get(modelType), change)) {
       const cached = this.queries.get(hash);
       if (!cached) continue;
       if (!change) {
@@ -889,7 +891,10 @@ export class QuerySubscriptionManager {
       );
       for (const hash of routedHashes(this.readIndex.get(change.table), change)) {
         const cached = this.queries.get(hash);
-        if (cached) this._apply(cached, change, this._route(cached, change));
+        // A list of the changed model itself was routed above.
+        if (cached && cached.modelType !== modelType) {
+          this._apply(cached, change, this._route(cached, change));
+        }
       }
     }
 
@@ -927,11 +932,6 @@ export class QuerySubscriptionManager {
     return (byTenant?.get(null) ?? 0) + (byTenant?.get(tenant) ?? 0);
   }
 
-  /** The lists of `modelType` a change can reach (`tenantsReached`). */
-  private _routedHashes(modelType: string, change?: Change): Iterable<string> {
-    return routedHashes(this.typeIndex.get(modelType), change);
-  }
-
   private _route(cached: CachedQuery, change: Change, read?: StoredRead): Route {
     return routeChange(
       change,
@@ -959,9 +959,11 @@ export class QuerySubscriptionManager {
     change: Change,
     absent: readonly CachedQuery[],
   ): Promise<void> {
-    const row = await this._readRow(absent[0]!.query, modelType, change.id);
+    const read: StoredRead = {
+      row: await this._readRow(absent[0]!.query, modelType, change.id),
+    };
     for (const cached of absent) {
-      this._apply(cached, change, this._route(cached, change, { row }));
+      this._apply(cached, change, this._route(cached, change, read));
     }
   }
 

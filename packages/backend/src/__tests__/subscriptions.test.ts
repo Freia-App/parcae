@@ -2734,6 +2734,25 @@ describe("QuerySubscriptionManager — a change reaches only the lists it can ch
     expect([inA.calls.find, inB.calls.find, undeclared.calls.find]).toEqual([3, 2, 1]);
   });
 
+  it("a list whose scope reads its own table re-runs once for a change to it", async () => {
+    // A recipe shown because another recipe row says so reads its own table.
+    const recipes = createTrackedQuerySource("recipe", [row("r1", { org: "a" })], {
+      sql: "recipes",
+    });
+    await manager.subscribe({ socketId: "r1", query: recipes.query, tenant: "a", reads: ["recipes"] });
+
+    manager.onModelChange("recipe", {
+      table: "recipes",
+      op: "update",
+      id: "r9",
+      changedFields: ["browsable"],
+      tenants: ["a"],
+    });
+    await tick();
+
+    expect(recipes.calls.find).toBe(2);
+  });
+
   it("a change to a table the model's sanitize reads re-runs its lists", async () => {
     const meals = createTrackedQuerySource("meal", [row("n1", { photo: "signed" })], {
       sql: "meals",
