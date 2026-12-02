@@ -117,6 +117,8 @@ function createTrackedQuerySource(
     adapter?: any;
     sql?: string;
     realtime?: { probeInserts?: boolean };
+    /** Holds the nth find after it has read its rows, until the promise settles. */
+    holdFind?: (n: number) => Promise<void> | undefined;
   } = {},
 ) {
   let currentResults = initialResults;
@@ -143,7 +145,9 @@ function createTrackedQuerySource(
       }),
       find: async () => {
         calls.find++;
-        return currentResults.map(wrap);
+        const results = currentResults;
+        await options.holdFind?.(calls.find);
+        return results.map(wrap);
       },
       first: async () => {
         calls.first.push(id);
@@ -2468,6 +2472,103 @@ describe("QuerySubscriptionManager — a change reaches only the lists it can ch
       { find: 1, first: [] },
       { find: 2, first: [] },
     ]);
+  });
+
+  it("a list holding a row its own steps now reject drops it", async () => {
+    const stored = storedRows({ t1: { id: "t1", status: "done" } });
+    const open = createTrackedQuerySource("task", [row("t1", { status: "open" })], {
+      adapter: stored.adapter,
+      sql: "open",
+    });
+    await manager.subscribe({
+      socketId: "s1",
+      query: open.query,
+      steps: [{ method: "where", args: ["status", "open"] }],
+    });
+    open.setResults([]);
+
+    manager.onModelChange("task", {
+      table: "tasks",
+      op: "update",
+      id: "t1",
+      changedFields: ["status"],
+    });
+    await tick();
+
+    expect(opsTo("s1")).toEqual([{ op: "remove", id: "t1" }]);
+  });
+
+  it("a list with an orWhere is never ruled out in memory", async () => {
+    const stored = storedRows({ t2: { id: "t2", status: "waiting" } });
+    const list = createTrackedQuerySource("task", [], {
+      adapter: stored.adapter,
+      sql: "open or waiting",
+    });
+    await manager.subscribe({
+      socketId: "s1",
+      query: list.query,
+      steps: [
+        { method: "where", args: ["status", "open"] },
+        { method: "orWhere", args: ["status", "waiting"] },
+      ],
+    });
+    list.setResults([row("t2", { status: "waiting" })]);
+
+    manager.onModelChange("task", {
+      table: "tasks",
+      op: "insert",
+      id: "t2",
+      changedFields: [],
+    });
+    await tick();
+
+    expect(opsTo("s1")).toEqual([
+      { op: "add", id: "t2", data: { id: "t2", status: "waiting" } },
+    ]);
+  });
+
+  it("a list mid re-run hears a change its steps reject, since the re-run may have read the row before it", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const stored = storedRows({ t1: { id: "t1", patient: "p1" } });
+    const forP1 = createTrackedQuerySource("task", [], {
+      adapter: stored.adapter,
+      sql: "p1",
+      holdFind: (n) => (n === 2 ? gate : undefined),
+    });
+    await manager.subscribe({
+      socketId: "s1",
+      query: forP1.query,
+      steps: [{ method: "where", args: ["patient", "p1"] }],
+    });
+
+    // The re-run for the new task reads it as patient 1's, then waits.
+    forP1.setResults([row("t1", { patient: "p1" })]);
+    manager.onModelChange("task", {
+      table: "tasks",
+      op: "insert",
+      id: "t1",
+      changedFields: [],
+    });
+    await tick();
+
+    // The task moves to patient 2 before that re-run lands.
+    stored.rows.t1 = { id: "t1", patient: "p2" };
+    forP1.setResults([]);
+    manager.onModelChange("task", {
+      table: "tasks",
+      op: "update",
+      id: "t1",
+      changedFields: ["patient"],
+    });
+    await tick();
+    release();
+    await tick();
+    await tick();
+
+    expect(opsTo("s1").at(-1)).toEqual({ op: "remove", id: "t1" });
   });
 
   it("a row the read cannot reach is checked by every list's own scoped read", async () => {
