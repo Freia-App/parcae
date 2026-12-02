@@ -20,55 +20,47 @@ const ListModel = {
 
 function prepare(steps: unknown) {
   const { adapter, calls } = createTestAdapter();
-  prepareClientQuery({
-    ModelClass: ListModel,
-    scopeResult: { user: "u1" },
-    rawSteps: steps,
-    modelByType: new Map([["list", ListModel]]),
-    adapter,
-  });
-  return calls;
+  return {
+    ...prepareClientQuery({
+      ModelClass: ListModel,
+      scopeResult: { user: "u1" },
+      rawSteps: steps,
+      modelByType: new Map([["list", ListModel]]),
+      adapter,
+    }),
+    calls,
+  };
 }
 
 describe("prepareClientQuery select-id projection", () => {
   it("prepends id to a select that omits it", () => {
-    const calls = prepare([{ method: "select", args: ["project", "user"] }]);
+    const { calls } = prepare([{ method: "select", args: ["project", "user"] }]);
     const select = calls.find((c) => c.method === "select");
     expect(select?.args).toEqual(["id", "project", "user"]);
   });
 
   it("leaves a select that already includes id untouched", () => {
-    const calls = prepare([{ method: "select", args: ["id", "project"] }]);
+    const { calls } = prepare([{ method: "select", args: ["id", "project"] }]);
     const select = calls.find((c) => c.method === "select");
     expect(select?.args).toEqual(["id", "project"]);
   });
 
   it("handles array-form select args", () => {
-    const calls = prepare([{ method: "select", args: [["project", "user"]] }]);
+    const { calls } = prepare([{ method: "select", args: [["project", "user"]] }]);
     const select = calls.find((c) => c.method === "select");
     expect(select?.args).toEqual(["id", "project", "user"]);
   });
 
   it("does not fabricate a select step when the client sent none", () => {
-    const calls = prepare([{ method: "where", args: [{ project: "p1" }] }]);
+    const { calls } = prepare([{ method: "where", args: [{ project: "p1" }] }]);
     expect(calls.find((c) => c.method === "select")).toBeUndefined();
   });
 });
 
-function prepared(steps: unknown) {
-  const { adapter } = createTestAdapter();
-  return prepareClientQuery({
-    ModelClass: ListModel,
-    scopeResult: { user: "u1" },
-    rawSteps: steps,
-    modelByType: new Map([["list", ListModel]]),
-    adapter,
-  });
-}
 
 describe("prepareClientQuery sort tie-break", () => {
   const orders = (steps: unknown) =>
-    prepared(steps)
+    prepare(steps)
       .steps.filter((s: { method: string }) => s.method === "orderBy")
       .map((s: { args: unknown[] }) => s.args);
 
@@ -112,12 +104,12 @@ describe("prepareClientQuery sort tie-break", () => {
       })),
       { method: "orderBy", args: ["user", "desc"] },
     ];
-    expect(prepared(steps).steps).toHaveLength(100);
+    expect(prepare(steps).steps).toHaveLength(100);
   });
 });
 
 describe("prepareClientQuery selected columns", () => {
-  const columns = (steps: unknown) => prepared(steps).columns;
+  const columns = (steps: unknown) => prepare(steps).columns;
 
   it("names the columns a select asks for, with id, and every column otherwise", () => {
     expect(columns([{ method: "select", args: ["project"] }])).toEqual(

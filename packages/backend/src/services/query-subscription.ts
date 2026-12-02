@@ -9,7 +9,8 @@
  *     → { query, countQuery, expandResolved, steps }
  *
  *   runQuerySubscription({ ...prep, socketId, user, force? })
- *     → { hash, answer() }, answer() reading { items, totalCount } at the reply
+ *     → { hash, answer() }, answer() reading the rows at the reply and the
+ *       total as counted
  *
  *   runQueryStatic({ ...prep, user })
  *     → { items, totalCount }
@@ -22,7 +23,8 @@
  * paths, and the socket-RPC resync handler.
  *
  * `runQuerySubscription` consumes a prep result, reads the primary-backed
- * cache from `adapter.subscriptions`, and returns the wire-ready row set.
+ * cache from `adapter.subscriptions`, and returns its hash with an
+ * `answer()` that reads the wire-ready rows.
  * Two call sites use it: the LIST handler (when
  * `req._socketId` is set AND the request didn't opt out via
  * `__subscribe: false`) and the socket-RPC `resync` handler (for

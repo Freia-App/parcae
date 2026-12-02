@@ -25,7 +25,7 @@ async function until(check: () => boolean): Promise<void> {
   expect(check()).toBe(true);
 }
 
-/** A list of one model's rows; `heldCount` holds every count after the first. */
+/** A list of one model's rows; `counts.held` holds every count after the first. */
 function list(modelType: string, rows: { current: Row[] }, limit?: number) {
   const wrap = (row: Row) => ({ __data: row, sanitize: () => ({ ...row }) });
   const counts = { calls: 0, held: null as Promise<void> | null };
@@ -37,32 +37,25 @@ function list(modelType: string, rows: { current: Row[] }, limit?: number) {
       return rows.current.length;
     }),
   };
-  const chain = (ids: string[] | null = null): any => {
-    const query: any = {
-      __adapter: adapter,
-      __modelType: modelType,
-      __modelClass: { type: modelType, __schema: { title: "string" } },
-      exec: () => ({
-        _single: { limit },
-        toSQL: () => ({
-          sql: `select * from "${modelType}s"${limit ? ` limit ${limit}` : ""}`,
-          bindings: [],
-        }),
+  // Every read goes through `executeSubscriptionQuery`, which ignores the chain.
+  const query: any = {
+    __adapter: adapter,
+    __modelType: modelType,
+    __modelClass: { type: modelType, __schema: { title: "string" } },
+    exec: () => ({
+      _single: { limit },
+      toSQL: () => ({
+        sql: `select * from "${modelType}s"${limit ? ` limit ${limit}` : ""}`,
+        bindings: [],
       }),
-      clone: () => chain(ids),
-      where: (field: string, value: unknown) =>
-        field === "id" ? chain([String(value)]) : query,
-      whereIn: (field: string, values: string[]) =>
-        field === "id" ? chain(values) : query,
-      clearLimit: () => query,
-      limit: () => query,
-      offset: () => query,
-      find: async () =>
-        rows.current.filter((row) => !ids || ids.includes(row.id)).map(wrap),
-    };
-    return query;
+    }),
+    clone: () => query,
+    whereIn: () => query,
+    clearLimit: () => query,
+    limit: () => query,
+    offset: () => query,
   };
-  return { adapter, counts, query: chain() };
+  return { adapter, counts, query };
 }
 
 function retitle(rows: { current: Row[] }, id: string, title: string): Change {
@@ -131,7 +124,6 @@ function reconnect() {
     frames,
     manager,
     answer,
-    // The first list is subscribed; the second is still being read.
     secondListReading: until(
       () => others.adapter.executeSubscriptionQuery.mock.calls.length > 0,
     ),
@@ -192,7 +184,6 @@ describe("a list's answer to a screen", () => {
       adapter,
       isSessionCurrent: () => true,
     });
-    // A frame the socket is sent after the subscribe, before the reply.
     manager.onModelChange("thing", retitle(rows, "r1", "new"));
     await until(() => frames.some((frame) => frame.socketId === "screen"));
 

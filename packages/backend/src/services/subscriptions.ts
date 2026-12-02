@@ -181,14 +181,14 @@ interface SubscriptionOptions {
   count?: QueryChain<any>;
 }
 
-/** What a list answers a screen with. */
 export interface ListAnswer {
   items: Record<string, any>[];
   totalCount?: number;
 }
 
-export interface SubscribeResult extends ListAnswer {
+export interface SubscribeResult {
   hash: string;
+  items: Record<string, any>[];
   /**
    * The list's rows as of the call, with its total as counted. Call it
    * as the reply goes out: a frame the socket was sent before is in the
@@ -509,7 +509,6 @@ const EMPTY_EXPAND: readonly ResolvedExpand[] = Object.freeze([]);
 export class QuerySubscriptionManager {
   private queries = new Map<string, CachedQuery>();
   private creating = new Map<string, Promise<CachedQuery>>();
-  /** The subscribe in progress per socket and list, keyed `socket\0hash`. */
   private subscribing = new Map<string, Promise<void>>();
   /** Lists a client closed while a subscribe to them was in progress. */
   private closes = new Map<string, number>();
@@ -611,7 +610,6 @@ export class QuerySubscriptionManager {
     // other failing would release this one's subscription with its own.
     const key = turnKey(socketId, hash);
     const ahead = this.subscribing.get(key);
-    const closesBefore = this.closes.get(key) ?? 0;
     let endTurn!: () => void;
     const turn = new Promise<void>((resolve) => {
       endTurn = resolve;
@@ -626,12 +624,15 @@ export class QuerySubscriptionManager {
 
     let reserved = false;
     try {
-      if (ahead) await ahead;
-      if (
-        (this.socketGenerations.get(socketId) ?? 0) !== socketGeneration ||
-        (this.closes.get(key) ?? 0) !== closesBefore
-      ) {
-        return unanswered(hash);
+      if (ahead) {
+        const closesBefore = this.closes.get(key) ?? 0;
+        await ahead;
+        if (
+          (this.socketGenerations.get(socketId) ?? 0) !== socketGeneration ||
+          (this.closes.get(key) ?? 0) !== closesBefore
+        ) {
+          return unanswered(hash);
+        }
       }
 
       // Per-socket cap enforced BEFORE the cache lookup so a socket
@@ -703,11 +704,19 @@ export class QuerySubscriptionManager {
       if (orderOptedOut) cached.emitOrder = false;
       await this._reconcileCreation(cached);
       if (extra.force && !created) await this._forceReeval(cached);
-      const totalCount = !opts.count
-        ? undefined
-        : created && this._isWhole(cached)
-          ? cached.result.size
-          : await this._count(opts.count);
+      const { hasOffset, limit } = cached.plan;
+      let totalCount: number | undefined;
+      if (opts.count) {
+        // A fresh read under its limit with no offset holds every row that matches.
+        if (created && !hasOffset && limit !== null && cached.result.size < limit) {
+          totalCount = cached.result.size;
+        } else {
+          const countAdapter = this._queryAdapter(opts.count);
+          totalCount = await (countAdapter?.executeSubscriptionCount
+            ? countAdapter.executeSubscriptionCount(opts.count)
+            : opts.count.count());
+        }
+      }
       if (
         (this.socketGenerations.get(socketId) ?? 0) !== socketGeneration ||
         !this.socketQueries.get(socketId)?.has(hash)
@@ -729,8 +738,13 @@ export class QuerySubscriptionManager {
       return {
         hash,
         items: [...cached.result.values()],
-        totalCount,
-        answer: () => this._answer(socketId, answered, totalCount),
+        // The total stays as counted: the rows cannot tell whether the
+        // count is older or newer than they are.
+        answer: () => {
+          if (!answered.subscribers.has(socketId)) return { items: [] };
+          const items = [...answered.result.values()];
+          return totalCount === undefined ? { items } : { items, totalCount };
+        },
       };
     } catch (err) {
       if (reserved) this._leave(socketId, hash);
@@ -750,21 +764,6 @@ export class QuerySubscriptionManager {
         }
       }
     }
-  }
-
-  /**
-   * The rows `socketId` holds in `cached` as of now, none unless it
-   * subscribes, with the total as counted: the rows cannot tell whether
-   * the count is older or newer than they are.
-   */
-  private _answer(
-    socketId: string,
-    cached: CachedQuery,
-    counted: number | undefined,
-  ): ListAnswer {
-    if (!cached.subscribers.has(socketId)) return { items: [] };
-    const items = [...cached.result.values()];
-    return counted === undefined ? { items } : { items, totalCount: counted };
   }
 
   private async _createCached(opts: {
@@ -1553,20 +1552,6 @@ export class QuerySubscriptionManager {
 
     await this._hydrateRows(query, wireRows, expand, user);
     return wireRows;
-  }
-
-  /** A list read under its limit with no offset holds every row that matches. */
-  private _isWhole(cached: CachedQuery): boolean {
-    const { hasOffset, limit } = cached.plan;
-    return !hasOffset && limit !== null && cached.result.size < limit;
-  }
-
-  /** The list's total on the primary, as its rows are read. */
-  private async _count(count: QueryChain<any>): Promise<number> {
-    const adapter = this._queryAdapter(count);
-    return adapter?.executeSubscriptionCount
-      ? adapter.executeSubscriptionCount(count)
-      : count.count();
   }
 
   private async _hydrateRows(

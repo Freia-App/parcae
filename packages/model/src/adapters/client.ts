@@ -226,8 +226,7 @@ export class FrontendAdapter implements ModelAdapter {
       // unless it says otherwise: it exists to re-run the list the live
       // screens share and push the answer to them. The server still
       // subscribes a request that sends nothing, as older clients do.
-      const subscribe = options.subscribe ?? options.forceRefresh === true;
-      if (!subscribe) requestData.__subscribe = false;
+      if (!(options.subscribe ?? options.forceRefresh)) requestData.__subscribe = false;
       const result = await this.transport.get(path, requestData);
       // Read the list envelope under the pluralized collection key
       // (matching the backend route). The `${type}s` key is kept as a

@@ -3076,13 +3076,13 @@ describe("QuerySubscriptionManager, reads in batches", () => {
     };
     const totals: Array<number | undefined> = [];
     const read = async (socketId: string, list: ReturnType<typeof open>) => {
-      totals.push((await manager.subscribe({ socketId, ...list })).totalCount);
+      totals.push((await manager.subscribe({ socketId, ...list })).answer().totalCount);
       return counts;
     };
 
     const under = open("under", 25);
     expect(await read("s1", under)).toBe(0);
-    // A list another screen already holds is counted.
+    // A list another screen already holds may lag the database, so it is counted.
     expect(await read("s2", under)).toBe(1);
     // A full page may have more rows behind it.
     expect(await read("s1", open("full", 2))).toBe(2);
@@ -3116,7 +3116,7 @@ describe("QuerySubscriptionManager, reads in batches", () => {
     fail(new Error("connection reset"));
 
     await expect(first).rejects.toThrow("connection reset");
-    await expect(second).resolves.toMatchObject({ totalCount: 3 });
+    expect((await second).answer()).toMatchObject({ totalCount: 3 });
     expect(manager.stats).toMatchObject({ queries: 1, subscribers: 1 });
   });
 
