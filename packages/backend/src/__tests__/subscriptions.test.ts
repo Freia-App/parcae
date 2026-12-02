@@ -657,6 +657,20 @@ describe("QuerySubscriptionManager", () => {
       expect(manager.stats.subscribers).toBe(0);
     });
 
+    it("a closed list leaves nothing in the index of tables it read", async () => {
+      source.setResults([row("m1")]);
+      const sub = await manager.subscribe({
+        socketId: "s1",
+        query: source.query("staff-message"),
+        tenant: "a",
+        reads: ["teams"],
+      });
+
+      manager.unsubscribe("s1", sub.hash);
+
+      expect((manager as any).readIndex.size).toBe(0);
+    });
+
     it("should keep query alive if other subscribers remain", async () => {
       source.setResults([row("p1")]);
       const sub = await manager.subscribe({
