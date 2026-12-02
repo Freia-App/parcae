@@ -3090,6 +3090,36 @@ describe("QuerySubscriptionManager, reads in batches", () => {
     expect(totals).toEqual([2, 40, 40, 40]);
   });
 
+  it("a second subscribe from one socket to one list waits for the first", async () => {
+    let counts = 0;
+    let fail!: (err: Error) => void;
+    const adapter = {
+      executeSubscriptionCount: () => {
+        counts++;
+        // The first count fails after the second subscribe would have ended.
+        return counts === 1
+          ? new Promise<number>((_resolve, reject) => {
+              fail = reject;
+            })
+          : Promise.resolve(3);
+      },
+    };
+    const list = createTrackedQuerySource("task", [row("t1")], {
+      adapter,
+      sql: "held",
+      limit: 1,
+    });
+
+    const first = manager.subscribe({ socketId: "s1", query: list.query, count: list.query });
+    const second = manager.subscribe({ socketId: "s1", query: list.query, count: list.query });
+    await tick();
+    fail(new Error("connection reset"));
+
+    await expect(first).rejects.toThrow("connection reset");
+    await expect(second).resolves.toMatchObject({ totalCount: 3 });
+    expect(manager.stats).toMatchObject({ queries: 1, subscribers: 1 });
+  });
+
   it("a list that selects columns sends only those, with id, on its read and its refresh", async () => {
     const tracked = createTrackedQuerySource("task", [
       row("t1", { status: "open", patient: "p1", note: "private-ish" }),

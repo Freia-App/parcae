@@ -507,6 +507,8 @@ const EMPTY_EXPAND: readonly ResolvedExpand[] = Object.freeze([]);
 export class QuerySubscriptionManager {
   private queries = new Map<string, CachedQuery>();
   private creating = new Map<string, Promise<CachedQuery>>();
+  /** The subscribe in progress per socket and list, keyed `socket\0hash`. */
+  private subscribing = new Map<string, Promise<void>>();
   private socketQueries = new Map<string, Set<string>>();
   private socketGenerations = new Map<string, number>();
   private pendingSockets = new Map<string, number>();
@@ -600,6 +602,22 @@ export class QuerySubscriptionManager {
     const hash = hashFrom(compiled, expand, user, tenant);
     const socketGeneration = this.socketGenerations.get(socketId) ?? 0;
 
+    // One subscribe at a time per socket and list: one that overlapped
+    // another would skip the room the other had not joined yet, and the
+    // other failing would release this one's subscription with its own.
+    const turnKey = `${socketId}\0${hash}`;
+    const ahead = this.subscribing.get(turnKey);
+    let endTurn!: () => void;
+    const turn = new Promise<void>((resolve) => {
+      endTurn = resolve;
+    });
+    this.subscribing.set(turnKey, turn);
+    const release = () => {
+      endTurn();
+      if (this.subscribing.get(turnKey) === turn) this.subscribing.delete(turnKey);
+    };
+    if (ahead) await ahead;
+
     // Per-socket cap enforced BEFORE the cache lookup so a socket
     // can't unlock new subscriptions by re-requesting an already-
     // cached hash. The cap is on the socket's distinct-hash set
@@ -615,6 +633,7 @@ export class QuerySubscriptionManager {
         "subscriptions: socket hit the subscription cap, refusing new query",
         { socket: socketId, cap: this.maxSubscriptionsPerSocket, model: modelType },
       );
+      release();
       return unanswered(hash);
     }
 
@@ -708,6 +727,7 @@ export class QuerySubscriptionManager {
       if (reserved) this._releaseReservation(socketId, hash);
       throw err;
     } finally {
+      release();
       const pending = (this.pendingSockets.get(socketId) ?? 1) - 1;
       if (pending > 0) this.pendingSockets.set(socketId, pending);
       else {
