@@ -135,3 +135,25 @@ describe("FrontendAdapter findById errors", () => {
     await expect(adapter.findById(Post, "p1")).rejects.toBe(failure);
   });
 });
+
+describe("FrontendAdapter reads and server subscriptions", () => {
+  it("a one-off read asks the server not to subscribe; a chain that asks does", async () => {
+    const get = vi.fn(async () => ({ posts: [] }));
+    const adapter = new FrontendAdapter(createTransport({ get }));
+    const BoundPost = Post.bind(adapter);
+
+    await BoundPost.where({ title: "a" }).find();
+    await BoundPost.where({ title: "a" }).first();
+    const chain = adapter.query(BoundPost).where({ title: "a" });
+    await chain.withSubscribe!(true).find();
+    await chain.withSubscribe!(false).find();
+    // A forced read re-runs the list live screens share, so it subscribes.
+    await chain.withForceRefresh!().find();
+    await chain.withForceRefresh!().withSubscribe!(false).find();
+
+    expect(
+      get.mock.calls.map((call) => (call as unknown[])[1] as Record<string, unknown>)
+        .map((data) => data.__subscribe),
+    ).toEqual([false, false, undefined, false, undefined, false]);
+  });
+});

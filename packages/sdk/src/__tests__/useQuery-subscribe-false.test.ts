@@ -5,8 +5,9 @@
  *
  *   1. The cache key gets a `:nosub` suffix so static and dynamic
  *      mounts of the same chain don't share an entry.
- *   2. `doFetch` calls `chain.withSubscribe(false)` before `.find()`
- *      so the wire request carries `__subscribe: false`.
+ *   2. `doFetch` calls `chain.withSubscribe(entry.subscribe)` before
+ *      `.find()`, so a static entry's request carries
+ *      `__subscribe: false` and a live one asks to subscribe.
  *   3. Even if a misbehaving backend returns a `__queryHash`, the
  *      SDK doesn't attach a `query:${hash}` listener for static
  *      entries (defensive gate in `doFetch`).
@@ -149,7 +150,7 @@ describe("useQuery — { subscribe: false }", () => {
     expect(chain.findCalls).toBe(1);
   });
 
-  it("doFetch with subscribe:true (default) does NOT call withSubscribe and DOES attach a listener when hash is returned", async () => {
+  it("doFetch with subscribe:true (default) asks withSubscribe(true) and attaches a listener when hash is returned", async () => {
     const chain = makeChain({ results: [{ id: "1" }], queryHash: "h-dyn" });
     const client = new FakeClient() as any;
     const key = useQueryTest.buildKey("post", null, []);
@@ -158,7 +159,9 @@ describe("useQuery — { subscribe: false }", () => {
     await Promise.resolve();
     await Promise.resolve();
 
-    expect(chain.withSubscribeCalls).toBe(0);
+    // A chain that does not ask does not subscribe, so a live list asks.
+    expect(chain.withSubscribeCalls).toBe(1);
+    expect(chain.lastSubscribe).toBe(true);
     expect(client.countSubs("query:h-dyn")).toBe(1);
   });
 

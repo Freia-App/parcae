@@ -26,7 +26,7 @@ interface QueryChain<T> {
   __adapter?: any;
   /** Returns a sibling chain whose `.find()` sends `__forceRefresh: true`. */
   withForceRefresh?: () => QueryChain<T>;
-  /** Returns a sibling chain whose `.find()` sends `__subscribe: false`. */
+  /** Returns a sibling chain whose `.find()` subscribes on the server, or not. */
   withSubscribe?: (subscribe: boolean) => QueryChain<T>;
 }
 
@@ -840,11 +840,8 @@ function doFetch(
   if (opts.force && typeof fetchChain.withForceRefresh === "function") {
     fetchChain = fetchChain.withForceRefresh();
   }
-  if (
-    entry.subscribe === false &&
-    typeof fetchChain.withSubscribe === "function"
-  ) {
-    fetchChain = fetchChain.withSubscribe(false);
+  if (typeof fetchChain.withSubscribe === "function") {
+    fetchChain = fetchChain.withSubscribe(entry.subscribe);
   }
 
   const generation = ++entry.generation;
