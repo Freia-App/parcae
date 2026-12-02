@@ -31,6 +31,7 @@ import {
   orderEmissionDisabled,
   type QueryChain,
   type QueryStep,
+  type SchemaDefinition,
 } from "@parcae/model";
 import fastJsonPatch from "fast-json-patch";
 import type { Operation } from "fast-json-patch";
@@ -345,7 +346,7 @@ function dependencyPlan(
       !hasOpaqueOrder &&
       parsedOrderFields.has("id"),
     orderFields,
-    admits: filterOf(steps),
+    admits: filterOf(steps, query.__modelClass?.__schema),
   };
 }
 
@@ -353,27 +354,36 @@ function dependencyPlan(
  * The query's own steps as a test on one stored row. A client's predicates
  * reach SQL as one AND group beside the scope, so a plain equality, list or
  * null step that rejects a row rejects it for the query; an `orWhere` can
- * admit what the others reject. A step this cannot read, a value of another
- * type than the stored one, and the scope are left to the scoped read: the
- * test only ever rules a query out.
+ * admit what the others reject. Only a column the model declares as text, a
+ * reference or a number is compared, and only with a value of that type: a
+ * json value, a numeric read back as text ("5.00") and an undeclared column
+ * compare by Postgres's own rules, so those steps, and the scope, are left
+ * to the scoped read. The test only ever rules a query out.
  */
 function filterOf(
   steps: readonly QueryStep[] | undefined,
+  schema: SchemaDefinition | undefined,
 ): (row: Record<string, unknown>) => boolean {
   const tests: Array<(row: Record<string, unknown>) => boolean> = [];
-  const column = (name: unknown): name is string =>
-    typeof name === "string" && name.length > 0 && !name.includes(".");
-  const plain = (value: unknown): value is string | number =>
-    typeof value === "string" || typeof value === "number";
-  // Postgres compares a stored "5.00" equal to 5; only like with like is read.
+  const typeOf = (name: unknown) =>
+    typeof name === "string" ? schema?.[name] : undefined;
+  const kindOf = (name: unknown): "string" | "number" | null => {
+    const type = typeOf(name);
+    if (type === "string" || type === "text") return "string";
+    if (typeof type === "object" && type?.kind === "ref") return "string";
+    if (type === "integer" || type === "number") return "number";
+    return null;
+  };
+  // A stored NULL equals nothing; a stored value of another type is left to SQL.
   const differs = (stored: unknown, value: string | number) =>
-    plain(stored) && typeof stored === typeof value && stored !== value;
+    stored === null || (typeof stored === typeof value && stored !== value);
   const equals = (name: unknown, value: unknown) => {
-    if (!column(name)) return;
+    const kind = kindOf(name);
+    if (kind === null || typeof name !== "string") return;
     if (value === null) {
       tests.push((row) => row[name] === undefined || row[name] === null);
-    } else if (plain(value)) {
-      tests.push((row) => !differs(row[name], value));
+    } else if (typeof value === kind) {
+      tests.push((row) => !differs(row[name], value as string | number));
     }
   };
   for (const step of steps ?? []) {
@@ -390,17 +400,28 @@ function filterOf(
         break;
       case "whereIn": {
         const values = rest[0];
-        if (!column(name) || !Array.isArray(values) || !values.every(plain)) {
+        const kind = kindOf(name);
+        if (
+          kind === null ||
+          typeof name !== "string" ||
+          !Array.isArray(values) ||
+          !values.every((value) => typeof value === kind)
+        ) {
           break;
         }
         tests.push((row) => values.some((value) => !differs(row[name], value)));
         break;
       }
       case "whereNull":
-        equals(name, null);
+        if (typeOf(name) !== undefined && typeof name === "string") {
+          tests.push((row) => row[name] === undefined || row[name] === null);
+        }
         break;
       case "whereNotNull":
-        if (column(name)) tests.push((row) => row[name] !== null);
+        // A json column reads a stored JSON null back as null.
+        if (typeOf(name) !== undefined && typeOf(name) !== "json") {
+          tests.push((row) => row[name as string] !== null);
+        }
         break;
       default:
         if (step.method.startsWith("orWhere")) return () => true;

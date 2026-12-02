@@ -119,6 +119,7 @@ function createTrackedQuerySource(
     realtime?: { probeInserts?: boolean };
     /** Holds the nth find after it has read its rows, until the promise settles. */
     holdFind?: (n: number) => Promise<void> | undefined;
+    schema?: Record<string, unknown>;
   } = {},
 ) {
   let currentResults = initialResults;
@@ -133,7 +134,11 @@ function createTrackedQuerySource(
   const makeChain = (id: string | string[] | null = null): any => {
     const chain: any = {
       __adapter: options.adapter,
-      __modelClass: { type: modelType, realtime: options.realtime },
+      __modelClass: {
+        type: modelType,
+        realtime: options.realtime,
+        __schema: options.schema ?? TRACKED_SCHEMA,
+      },
       __modelType: modelType,
       clearLimit: () => chain,
       clone: () => makeChain(id),
@@ -186,6 +191,14 @@ function createTrackedQuerySource(
     },
   };
 }
+
+// The columns the tracked lists filter on, as a model would declare them.
+const TRACKED_SCHEMA = {
+  org: "string",
+  patient: { kind: "ref", target: {} },
+  status: "string",
+  thread: "string",
+};
 
 // A model whose read scope reads only the row, so inserts are probed.
 const PROBE_INSERTS = { realtime: { probeInserts: true } };
@@ -2530,6 +2543,59 @@ describe("QuerySubscriptionManager — a change reaches only the lists it can ch
 
     expect(stored.asked).toEqual([]);
     expect(page2.calls.find).toBe(2);
+  });
+
+  it("a list's steps rule out only what Postgres would compare the same way", async () => {
+    const stored = storedRows({
+      r1: { id: "r1", patient: null, value: "positive", pageFrom: "1.0" },
+    });
+    const schema = {
+      patient: { kind: "ref", target: {} },
+      value: "json",
+      pageFrom: "number",
+    };
+    const lists = {
+      // A stored NULL equals no patient.
+      patient: [{ method: "where", args: ["patient", "p1"] }],
+      // A json string is compared as json text by Postgres.
+      json: [{ method: "where", args: ["value", '"positive"'] }],
+      // A numeric column reads back as text; 1 = '1.0' in Postgres.
+      numeric: [{ method: "where", args: ["pageFrom", 1] }],
+      numericText: [{ method: "where", args: ["pageFrom", "1"] }],
+    };
+    const sources = Object.fromEntries(
+      Object.keys(lists).map((name) => [
+        name,
+        createTrackedQuerySource("inbound-result", [], {
+          adapter: stored.adapter,
+          sql: name,
+          schema,
+        }),
+      ]),
+    );
+    for (const [name, steps] of Object.entries(lists)) {
+      await manager.subscribe({
+        socketId: name,
+        query: sources[name]!.query,
+        tenant: "a",
+        steps,
+      });
+    }
+
+    manager.onModelChange("inbound-result", {
+      table: "inbound-results",
+      op: "insert",
+      id: "r1",
+      changedFields: [],
+    });
+    await tick();
+
+    expect(stored.asked).toEqual(["r1"]);
+    expect(
+      Object.fromEntries(
+        Object.entries(sources).map(([name, source]) => [name, source.calls.find]),
+      ),
+    ).toEqual({ patient: 1, json: 2, numeric: 2, numericText: 2 });
   });
 
   it("a list with an orWhere is never ruled out in memory", async () => {
