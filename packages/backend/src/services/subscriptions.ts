@@ -997,14 +997,18 @@ export class QuerySubscriptionManager {
   }
 
   /**
-   * Whether the list can be left alone when its own steps reject the row: it
-   * does not hold the row, no re-run that may have read the row's old state
-   * is under way, and a row it never held cannot move its page (only an
-   * insert can say that of a page past the first). A deleted row the list
-   * does not hold needs nothing more.
+   * Whether the list can be left alone when its own steps reject the row: its
+   * scope declares its tenant, which declares it reads only the row (a scope
+   * that reads another table, such as who may read the row, re-applies to
+   * the rows the list holds on each change, as before); it does not hold the
+   * row; no re-run that may have read the row's old state is under way; and
+   * a row it never held cannot move its page (only an insert can say that of
+   * a page past the first). A deleted row the list does not hold needs
+   * nothing more.
    */
   private _mayRuleOut(cached: CachedQuery, change: Change): boolean {
     return (
+      cached.tenant !== null &&
       !cached.result.has(change.id) &&
       !cached.coalesce.inFlight &&
       (change.op === "insert" || !cached.dependency.hasOffset)

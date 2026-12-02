@@ -2423,16 +2423,19 @@ describe("QuerySubscriptionManager — a change reaches only the lists it can ch
     await manager.subscribe({
       socketId: "s1",
       query: forP1.query,
+      tenant: "a",
       steps: [{ method: "where", args: ["patient", "p1"] }],
     });
     await manager.subscribe({
       socketId: "s2",
       query: forP2.query,
+      tenant: "a",
       steps: [{ method: "where", args: ["patient", "p2"] }],
     });
     await manager.subscribe({
       socketId: "s3",
       query: open.query,
+      tenant: "a",
       steps: [{ method: "whereIn", args: ["status", ["open", "waiting"]] }],
     });
 
@@ -2483,6 +2486,7 @@ describe("QuerySubscriptionManager — a change reaches only the lists it can ch
     await manager.subscribe({
       socketId: "s1",
       query: open.query,
+      tenant: "a",
       steps: [{ method: "where", args: ["status", "open"] }],
     });
     open.setResults([]);
@@ -2507,6 +2511,7 @@ describe("QuerySubscriptionManager — a change reaches only the lists it can ch
     await manager.subscribe({
       socketId: "s1",
       query: list.query,
+      tenant: "a",
       steps: [
         { method: "where", args: ["status", "open"] },
         { method: "orWhere", args: ["status", "waiting"] },
@@ -2541,6 +2546,7 @@ describe("QuerySubscriptionManager — a change reaches only the lists it can ch
     await manager.subscribe({
       socketId: "s1",
       query: forP1.query,
+      tenant: "a",
       steps: [{ method: "where", args: ["patient", "p1"] }],
     });
 
@@ -2571,6 +2577,33 @@ describe("QuerySubscriptionManager — a change reaches only the lists it can ch
     expect(opsTo("s1").at(-1)).toEqual({ op: "remove", id: "t1" });
   });
 
+  it("a list that declares no tenant re-runs for a row its steps reject, since its scope may read another table", async () => {
+    // A staff member who left the clinic keeps a thread open; the next
+    // message anywhere re-applies the scope that now hides the thread.
+    const stored = storedRows({ m2: { id: "m2", thread: "everyone" } });
+    const thread = createTrackedQuerySource("staff-message", [row("m1", { thread: "duo" })], {
+      adapter: stored.adapter,
+      sql: "duo",
+    });
+    await manager.subscribe({
+      socketId: "s1",
+      query: thread.query,
+      steps: [{ method: "where", args: ["thread", "duo"] }],
+    });
+    thread.setResults([]);
+
+    manager.onModelChange("staff-message", {
+      table: "staff-messages",
+      op: "insert",
+      id: "m2",
+      changedFields: [],
+    });
+    await tick();
+
+    expect(stored.asked).toEqual([]);
+    expect(opsTo("s1")).toEqual([{ op: "remove", id: "m1" }]);
+  });
+
   it("a row the read cannot reach is checked by every list's own scoped read", async () => {
     const lists = ["p1", "p2"].map((patient) =>
       createTrackedQuerySource("task", [], {
@@ -2586,6 +2619,7 @@ describe("QuerySubscriptionManager — a change reaches only the lists it can ch
       await manager.subscribe({
         socketId: `s${i}`,
         query: list.query,
+        tenant: "a",
         steps: [{ method: "where", args: ["patient", `p${i + 1}`] }],
       });
     }
