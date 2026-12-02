@@ -257,6 +257,9 @@ const SYSTEM_DATA_KEYS = new Set([
   "tmp",
 ]);
 
+/** Each model class's field-initializer keys, read from its first instance before data lands. */
+const INITIALIZED_FIELDS = new WeakMap<Function, ReadonlySet<string>>();
+
 // ─── Lazy Query Chain ────────────────────────────────────────────────────────
 // Records query steps without needing an adapter. The adapter is resolved
 // lazily when a terminal method (.find(), .first(), .count()) is called.
@@ -969,6 +972,9 @@ export class Model extends EventEmitter {
   _apply(): void {
     const data = this[SYM_PENDING_DATA] ?? {};
     delete this[SYM_PENDING_DATA];
+    if (!INITIALIZED_FIELDS.has(this.constructor)) {
+      INITIALIZED_FIELDS.set(this.constructor, new Set(Object.keys(this)));
+    }
 
     // System fields — always set, even when `data` is empty, so a new
     // instance always has a stable id / timestamps. `type` is NOT set
@@ -1093,10 +1099,21 @@ export class Model extends EventEmitter {
     }
   }
 
-  /** Install the synchronized raw-value companion used by ref fields. */
+  /**
+   * Install the synchronized raw-value companion used by ref fields. A
+   * declared field's goes once on the class's prototype: the accessor reads
+   * `this`, so every object built on the prototype projects its raw ids, a
+   * clone included. Any other key a row or write carries keeps its own on
+   * the instance, so a stream of new overflow keys cannot grow the prototype.
+   */
   private _installRawAccessor(field: string): void {
-    if (Object.getOwnPropertyDescriptor(this, `$${field}`)) return;
-    Object.defineProperty(this, `$${field}`, {
+    const ModelClass = this.constructor as typeof Model;
+    const declared =
+      Object.prototype.hasOwnProperty.call(ModelClass.__schema ?? {}, field) ||
+      (INITIALIZED_FIELDS.get(ModelClass)?.has(field) ?? false);
+    const owner = declared ? Object.getPrototypeOf(this) : this;
+    if (Object.prototype.hasOwnProperty.call(owner, `$${field}`)) return;
+    Object.defineProperty(owner, `$${field}`, {
       configurable: true,
       enumerable: false,
       get(this: any) {
@@ -1149,6 +1166,15 @@ export class Model extends EventEmitter {
   /** @internal — last server-authoritative view; what flush() diffs against */
   get __serverSnapshot(): Readonly<Record<string, any>> {
     return this[SYM_SNAPSHOT];
+  }
+
+  /** @internal — adapter-only. `hydrate()` seeds the snapshot from the
+   * data it's given, which for a save's captured operation model is the
+   * POST-edit state; the backend adapter uses this to re-seed the
+   * captured model with the caller's true pre-save snapshot so save
+   * hooks can diff before → after. */
+  set __serverSnapshot(data: Readonly<Record<string, any>>) {
+    this[SYM_SNAPSHOT] = structuredClone(data) as Record<string, any>;
   }
 
   // ── Dot-path Accessors ──────────────────────────────────────────────

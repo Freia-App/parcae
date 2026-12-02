@@ -1,13 +1,13 @@
 import { EventEmitter } from 'eventemitter3';
 import { FrontendAdapter, Model, SYM_SERVER_MERGE } from '@parcae/model';
-import { StrictMode } from 'react';
+import { StrictMode, useState } from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { ParcaeClient } from '../client';
 import { ConnectionMachine } from '../connection-machine';
 import { ParcaeProvider } from '../react/Provider';
-import { useModelAtomic } from '../react/useModelAtomic';
+import { useModelAtomic, useModelsAtomic } from '../react/useModelAtomic';
 import { useQuery, prefetch, __test as useQueryTest } from '../react/useQuery';
 import { useSaving } from '../react/useSaving';
 import { useSetting } from '../react/useSetting';
@@ -316,6 +316,69 @@ describe('mounted React SDK hooks', () => {
     expect(renders).toBe(2);
     expect(latest).not.toBe(initial);
     expect(latest).toEqual(initial);
+  });
+
+  it('shares one change listener per model across atomic readers', async () => {
+    const fake = new FakeClient();
+    const a = Post.hydrate(fake.adapter, { id: 'a', title: 'one' });
+    const b = Post.hydrate(fake.adapter, { id: 'b', title: 'two' });
+    const models = [a, b];
+    let titles: readonly (string | undefined)[] = [];
+    let single: string | undefined;
+
+    function Capture() {
+      titles = useModelsAtomic<string>(models, 'title');
+      single = useModelAtomic<string>(a, 'title');
+      return null;
+    }
+
+    await act(async () => {
+      renderer = create(<Capture />);
+    });
+    expect(titles).toEqual(['one', 'two']);
+    expect(a.listenerCount('change')).toBe(1);
+    expect(b.listenerCount('change')).toBe(1);
+
+    await act(async () => {
+      a[SYM_SERVER_MERGE]({ id: 'a', title: 'uno' });
+      await Promise.resolve();
+    });
+    expect(titles).toEqual(['uno', 'two']);
+    expect(single).toBe('uno');
+
+    await act(async () => {
+      b[SYM_SERVER_MERGE]({ id: 'b', title: 'dos' });
+      await Promise.resolve();
+    });
+    expect(titles).toEqual(['uno', 'dos']);
+
+    await act(async () => renderer?.unmount());
+    renderer = null;
+    expect(a.listenerCount('change')).toBe(0);
+    expect(b.listenerCount('change')).toBe(0);
+  });
+
+  it('shows a field set in place on the next render, before any change event', async () => {
+    const fake = new FakeClient();
+    const a = Post.hydrate(fake.adapter, { id: 'a', title: 'one' });
+    const b = Post.hydrate(fake.adapter, { id: 'b', title: 'two' });
+    const models = [a, b];
+    let titles: readonly (string | undefined)[] = [];
+    let rerender!: () => void;
+
+    function Capture() {
+      const [, setTick] = useState(0);
+      rerender = () => setTick((tick) => tick + 1);
+      titles = useModelsAtomic<string>(models, 'title');
+      return null;
+    }
+
+    await act(async () => {
+      renderer = create(<Capture />);
+    });
+    a.title = 'uno';
+    await act(async () => rerender());
+    expect(titles).toEqual(['uno', 'two']);
   });
 
   it('does not fetch a query after the session is terminated', async () => {

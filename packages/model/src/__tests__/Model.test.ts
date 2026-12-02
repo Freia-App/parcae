@@ -1190,6 +1190,42 @@ describe("Model", () => {
       expect(after).toBe("a3");
     });
 
+    it("projects raw ids on a clone built from the model's prototype", () => {
+      const article = Article.hydrate(adapter, { title: "x", author: "a1" });
+      const clone = Object.assign(Object.create(Object.getPrototypeOf(article)), article);
+      expect(clone.$author).toBe("a1");
+      clone.author = "a2";
+      expect(clone.$author).toBe("a2");
+      expect(article.$author).toBe("a1");
+    });
+
+    it("keeps an overflow key's raw accessor on its own row, off the prototype", () => {
+      const article = Article.hydrate(adapter, {
+        title: "x",
+        author: "a1",
+        mood: "calm",
+      }) as any;
+      expect(article.$mood).toBe("calm");
+      expect(Object.prototype.hasOwnProperty.call(Article.prototype, "$mood")).toBe(false);
+
+      const other = Article.hydrate(adapter, { title: "y", tide: "high" }) as any;
+      expect(other.$tide).toBe("high");
+      expect(other.$mood).toBeUndefined();
+      expect(Object.prototype.hasOwnProperty.call(Article.prototype, "$tide")).toBe(false);
+    });
+
+    it("puts a schema-free class's initialised fields on the prototype", () => {
+      class Note extends Model {
+        static type = "note-raw-accessor" as const;
+        body: string = "";
+      }
+      const note = Note.hydrate(adapter, { body: "hi", extra: "x" }) as any;
+      const clone = Object.assign(Object.create(Object.getPrototypeOf(note)), note);
+      expect(clone.$body).toBe("hi");
+      expect(note.$extra).toBe("x");
+      expect(Object.prototype.hasOwnProperty.call(Note.prototype, "$extra")).toBe(false);
+    });
+
     it("keeps an unexpanded ref as its raw id without loading", () => {
       const findByIdSpy = vi.fn(async () => null);
       const oldFindById = adapter.findById;

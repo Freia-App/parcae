@@ -774,6 +774,14 @@ export class BackendAdapter implements ModelAdapter {
         } else {
           this._replaceOperationData(operationModel, persistedData);
         }
+        // Both merge paths refresh the snapshot to the just-persisted
+        // row, which would leave the after-hook diffing post against
+        // post. Restore the pre-save snapshot captured above so
+        // before/after set-diff hooks see the real transition. Not on
+        // create: create hooks diff from the created state itself.
+        if (!creating) {
+          (operationModel as any).__serverSnapshot = serverSnapshot;
+        }
         await this.runHooks(operationModel, action, "after", { cleanups });
         return persistedData;
       });
@@ -1850,7 +1858,7 @@ export class BackendAdapter implements ModelAdapter {
         );
       }
 
-      parsed.push({ op: o, column, colType, innerSegments });
+      if (o.op !== "test") parsed.push({ op: o, column, colType, innerSegments });
     }
 
     // Group by column
@@ -1868,12 +1876,10 @@ export class BackendAdapter implements ModelAdapter {
 
       // Scalar columns: direct value SET. Only `add` / `replace` /
       // `remove` are meaningful at the root of a scalar column; the
-      // other discriminants either need a json path (`move`, `copy`)
-      // or were short-circuited above (`test`).
+      // other discriminants need a json path (`move`, `copy`).
       if (colType !== "json") {
         const lastOp = columnOps[columnOps.length - 1]!;
         const op = lastOp.op;
-        if (op.op === "test") continue;
         // `value` is present on AddOperation / ReplaceOperation; a
         // bare `remove` leaves the field undefined → coerce to null.
         const value =
@@ -2051,8 +2057,6 @@ export class BackendAdapter implements ModelAdapter {
             }
             break;
           }
-          case "test":
-            break;
           default:
             throw new ClientError(`patch: unsupported op "${o.op}"`);
         }
@@ -2429,6 +2433,17 @@ export class BackendAdapter implements ModelAdapter {
         structuredClone(data),
       );
       captured.__isNew = creating;
+      // hydrate() seeds `__serverSnapshot` from `data` — the POST-edit
+      // state — which would make every save-hook before/after diff a
+      // no-op. Carry the caller's pre-save snapshot instead; the
+      // caller's own snapshot only refreshes AFTER adapter.save()
+      // resolves, so at this point it still holds the row as last
+      // read from the DB. Skipped when creating: create hooks diff
+      // from the empty set, and the save→create alias must not see a
+      // phantom "before" state.
+      if (!creating && model.__serverSnapshot) {
+        captured.__serverSnapshot = model.__serverSnapshot;
+      }
       return captured;
     }
 
