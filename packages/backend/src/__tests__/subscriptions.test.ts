@@ -2665,6 +2665,14 @@ describe("QuerySubscriptionManager — a change reaches only the lists it can ch
       changedFields: ["title"],
       tenants: ["a"],
     });
+    // A row filed from the tenant-less triage queue to another tenant.
+    manager.onModelChange("task", {
+      table: "tasks",
+      op: "update",
+      id: "t8",
+      changedFields: ["org"],
+      tenants: ["a", ""],
+    });
     quiet.release();
     await expect(subscribing).resolves.toMatchObject({ items: [row("t1", { title: "steady" })] });
     expect(quiet.finds()).toBe(1);

@@ -564,8 +564,8 @@ export class QuerySubscriptionManager {
   /** Cached query hashes by model, then by the tenant they are pinned to (null: any). */
   private typeIndex = new Map<string, Map<string | null, Set<string>>>();
   private changeRevisions = new Map<string, number>();
-  /** Changes by model and the tenant they named ("" key: a change that named none). */
-  private tenantRevisions = new Map<string, Map<string, number>>();
+  /** Changes by model and the tenant they named (null: a change that named none). */
+  private tenantRevisions = new Map<string, Map<string | null, number>>();
   private refreshRevision = 0;
   /**
    * Secondary index from expanded-target-type → cached query hashes.
@@ -944,7 +944,7 @@ export class QuerySubscriptionManager {
       byTenant = new Map();
       this.tenantRevisions.set(modelType, byTenant);
     }
-    for (const tenant of change?.tenants ?? [""]) {
+    for (const tenant of change?.tenants ?? [null]) {
       byTenant.set(tenant, (byTenant.get(tenant) ?? 0) + 1);
     }
     const absent: CachedQuery[] = [];
@@ -992,7 +992,7 @@ export class QuerySubscriptionManager {
   /** Changes that could reach a list of `modelType` pinned to `tenant`. */
   private _tenantRevision(modelType: string, tenant: string): number {
     const byTenant = this.tenantRevisions.get(modelType);
-    return (byTenant?.get("") ?? 0) + (byTenant?.get(tenant) ?? 0);
+    return (byTenant?.get(null) ?? 0) + (byTenant?.get(tenant) ?? 0);
   }
 
   /**
