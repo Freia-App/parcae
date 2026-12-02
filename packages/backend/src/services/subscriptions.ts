@@ -182,6 +182,23 @@ interface SubscriptionOptions {
   count?: QueryChain<any>;
 }
 
+/** What a list answers a screen with. */
+export interface ListAnswer {
+  items: Record<string, any>[];
+  totalCount?: number;
+}
+
+export interface SubscribeResult extends ListAnswer {
+  hash: string;
+  /**
+   * The list's rows and total as of the call. Call it as the reply goes
+   * out: a frame the socket was sent before is in them, and every later
+   * one reaches the socket after the reply. `items` were read earlier and
+   * would put an older copy back over such a frame.
+   */
+  answer(): ListAnswer;
+}
+
 interface SubscribeExtraOptions {
   /**
    * Force the cached result to be rebuilt from the database. Used by
@@ -569,7 +586,7 @@ export class QuerySubscriptionManager {
   async subscribe(
     opts: SubscriptionOptions,
     extra: SubscribeExtraOptions = {},
-  ): Promise<{ hash: string; items: Record<string, any>[]; totalCount?: number }> {
+  ): Promise<SubscribeResult> {
     const { socketId, query, steps } = opts;
     const user: SanitizerUser = opts.user ? dateSafeClone(opts.user) : null;
     const tenant = opts.tenant ?? null;
@@ -598,7 +615,7 @@ export class QuerySubscriptionManager {
         "subscriptions: socket hit the subscription cap, refusing new query",
         { socket: socketId, cap: this.maxSubscriptionsPerSocket, model: modelType },
       );
-      return { hash, items: [] };
+      return unanswered(hash);
     }
 
     const reserved = !alreadySubscribed;
@@ -648,7 +665,7 @@ export class QuerySubscriptionManager {
         !this.socketQueries.get(socketId)?.has(hash)
       ) {
         this._deleteCachedIfUnused(cached);
-        return { hash, items: [] };
+        return unanswered(hash);
       }
 
       cached.subscribers.add(socketId);
@@ -668,7 +685,7 @@ export class QuerySubscriptionManager {
       ) {
         cached.subscribers.delete(socketId);
         this._deleteCachedIfUnused(cached);
-        return { hash, items: [] };
+        return unanswered(hash);
       }
 
       // When the IO backend supports rooms, join the socket so the
@@ -679,7 +696,14 @@ export class QuerySubscriptionManager {
         this.joinRoom(socketId, this._roomFor(hash));
       }
 
-      return { hash, items: [...cached.result.values()], totalCount };
+      const counted = cached;
+      const sizeAtCount = cached.result.size;
+      return {
+        hash,
+        items: [...cached.result.values()],
+        totalCount,
+        answer: () => this._answer(socketId, counted, totalCount, sizeAtCount),
+      };
     } catch (err) {
       if (reserved) this._releaseReservation(socketId, hash);
       throw err;
@@ -696,13 +720,23 @@ export class QuerySubscriptionManager {
   }
 
   /**
-   * The rows `socketId` holds for `hash` as of now, every frame sent so far
-   * in them; none unless it subscribes. Read as an answer goes out, so each
-   * later frame reaches the socket after it.
+   * The rows `socketId` holds in `cached` as of now, none unless it
+   * subscribes; the total counted for them moves by the rows the list has
+   * gained or lost since.
    */
-  rows(socketId: string, hash: string): Record<string, any>[] {
-    const cached = this.queries.get(hash);
-    return cached?.subscribers.has(socketId) ? [...cached.result.values()] : [];
+  private _answer(
+    socketId: string,
+    cached: CachedQuery,
+    counted: number | undefined,
+    sizeAtCount: number,
+  ): ListAnswer {
+    if (!cached.subscribers.has(socketId)) return { items: [] };
+    const items = [...cached.result.values()];
+    if (counted === undefined) return { items };
+    return {
+      items,
+      totalCount: Math.max(items.length, counted + items.length - sizeAtCount),
+    };
   }
 
   private _releaseReservation(socketId: string, hash: string): void {
@@ -1557,4 +1591,8 @@ export class QuerySubscriptionManager {
       sockets: this.socketQueries.size,
     };
   }
+}
+
+function unanswered(hash: string): SubscribeResult {
+  return { hash, items: [], answer: () => ({ items: [] }) };
 }

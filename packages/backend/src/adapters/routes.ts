@@ -396,7 +396,7 @@ export function registerModelRoutes(
           if (socketId && adapter.subscriptions && wantsSubscription) {
             const force =
               data.__forceRefresh === true || data.__forceRefresh === "true";
-            const { items, hash, totalCount } = await runQuerySubscription({
+            const { hash, answer } = await runQuerySubscription({
               prep,
               socketId,
               user: ctx.user ?? null,
@@ -404,6 +404,7 @@ export function registerModelRoutes(
               force,
               isSessionCurrent: req._isSessionCurrent,
             });
+            const { items, totalCount } = answer();
 
             json(res, 200, {
               result: {

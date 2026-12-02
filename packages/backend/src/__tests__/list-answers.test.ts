@@ -78,6 +78,63 @@ function prep(query: any) {
   };
 }
 
+/** A reconnect resyncing two lists, held while it reads the second. */
+function reconnect() {
+  const thingRows = { current: [{ id: "r1", title: "old" }] };
+  const otherRows = { current: [{ id: "o1", title: "other" }] };
+  const things = list("thing", thingRows);
+  const others = list("other", otherRows);
+  const otherRead = gate();
+  const read = others.adapter.executeSubscriptionQuery.getMockImplementation()!;
+  others.adapter.executeSubscriptionQuery.mockImplementation(async () => {
+    await otherRead.opened;
+    return read();
+  });
+  const frames: Array<{ socketId: string; data: any }> = [];
+  const manager = new QuerySubscriptionManager(
+    (socketId, _event, data) => frames.push({ socketId, data }),
+    { debounceMs: 0, maxWaitMs: 0 },
+  );
+  const model = (type: string) => ({
+    type,
+    scope: { read: () => (qb: unknown) => qb },
+  });
+  const adapter = {
+    modelsByType: new Map([
+      ["thing", model("thing")],
+      ["other", model("other")],
+    ]),
+    queryFromClient: (ModelClass: { type: string }) =>
+      ModelClass.type === "thing" ? things.query : others.query,
+    batchFindByType: vi.fn(async () => new Map()),
+    executeSubscriptionCount: async (query: any) =>
+      query.__adapter.executeSubscriptionCount(query),
+    subscriptions: manager,
+  };
+
+  const answer = resyncQueries(
+    "screen",
+    null,
+    [
+      { key: "things", modelType: "thing", steps: [] },
+      { key: "others", modelType: "other", steps: [] },
+    ],
+    adapter as any,
+    { concurrency: 1, isSessionCurrent: () => true },
+  );
+  return {
+    thingRows,
+    frames,
+    manager,
+    answer,
+    // The first list is subscribed; the second is still being read.
+    secondListReading: until(
+      () => others.adapter.executeSubscriptionQuery.mock.calls.length > 0,
+    ),
+    openSecondList: otherRead.open,
+  };
+}
+
 describe("a list's answer to a screen", () => {
   it("a first load answers with a change the socket was sent while it counted", async () => {
     const rows = { current: [{ id: "r1", title: "old" }] };
@@ -112,60 +169,61 @@ describe("a list's answer to a screen", () => {
     await until(() => frames.some((frame) => frame.socketId === "screen"));
     counting.open();
 
-    const { items } = await loading;
-    expect(items).toEqual([{ id: "r1", title: "new" }]);
+    expect((await loading).answer().items).toEqual([{ id: "r1", title: "new" }]);
   });
 
-  it("a reconnect answers each list with a change the socket was sent before the ack", async () => {
-    const thingRows = { current: [{ id: "r1", title: "old" }] };
-    const otherRows = { current: [{ id: "o1", title: "other" }] };
-    const things = list("thing", thingRows);
-    const others = list("other", otherRows);
-    const otherRead = gate();
-    const read = others.adapter.executeSubscriptionQuery.getMockImplementation()!;
-    others.adapter.executeSubscriptionQuery.mockImplementation(async () => {
-      await otherRead.opened;
-      return read();
-    });
+  it("a first load's reply reads its rows as it goes out", async () => {
+    const rows = { current: [{ id: "r1", title: "old" }] };
+    const things = list("thing", rows);
     const frames: Array<{ socketId: string; data: any }> = [];
     const manager = new QuerySubscriptionManager(
       (socketId, _event, data) => frames.push({ socketId, data }),
       { debounceMs: 0, maxWaitMs: 0 },
     );
-    const model = (type: string) => ({
-      type,
-      scope: { read: () => (qb: unknown) => qb },
+    const adapter = { ...things.adapter, subscriptions: manager } as any;
+    const loaded = await runQuerySubscription({
+      prep: prep(things.query) as any,
+      socketId: "screen",
+      user: null,
+      adapter,
+      isSessionCurrent: () => true,
     });
-    const adapter = {
-      modelsByType: new Map([
-        ["thing", model("thing")],
-        ["other", model("other")],
-      ]),
-      queryFromClient: (ModelClass: { type: string }) =>
-        ModelClass.type === "thing" ? things.query : others.query,
-      batchFindByType: vi.fn(async () => new Map()),
-      executeSubscriptionCount: async (query: any) =>
-        query.__adapter.executeSubscriptionCount(query),
-      subscriptions: manager,
-    };
-
-    const resync = resyncQueries(
-      "screen",
-      null,
-      [
-        { key: "things", modelType: "thing", steps: [] },
-        { key: "others", modelType: "other", steps: [] },
-      ],
-      adapter as any,
-      { concurrency: 1, isSessionCurrent: () => true },
-    );
-    // The first list is subscribed; the second is still being read.
-    await until(() => others.adapter.executeSubscriptionQuery.mock.calls.length > 0);
-    manager.onModelChange("thing", retitle(thingRows, "r1", "new"));
+    // A frame the socket is sent after the subscribe, before the reply.
+    manager.onModelChange("thing", retitle(rows, "r1", "new"));
     await until(() => frames.some((frame) => frame.socketId === "screen"));
-    otherRead.open();
 
-    const answer = await resync;
+    expect(loaded.answer().items).toEqual([{ id: "r1", title: "new" }]);
+  });
+
+  it("a reconnect answers each list with a change the socket was sent before the ack", async () => {
+    const resync = reconnect();
+    await resync.secondListReading;
+    resync.manager.onModelChange("thing", retitle(resync.thingRows, "r1", "new"));
+    await until(() => resync.frames.some((frame) => frame.socketId === "screen"));
+    resync.openSecondList();
+
+    const answer = await resync.answer;
     expect(answer()[0]!.items).toEqual([{ id: "r1", title: "new" }]);
+  });
+
+  it("a reconnect's total moves with the rows it answers with", async () => {
+    const resync = reconnect();
+    await resync.secondListReading;
+    resync.thingRows.current = [
+      ...resync.thingRows.current,
+      { id: "r2", title: "added" },
+    ];
+    resync.manager.onModelChange("thing", {
+      table: "things",
+      op: "insert",
+      id: "r2",
+      changedFields: null,
+    });
+    await until(() => resync.frames.some((frame) => frame.socketId === "screen"));
+    resync.openSecondList();
+
+    const [things] = (await resync.answer)();
+    expect(things!.items).toHaveLength(2);
+    expect(things!.totalCount).toBe(2);
   });
 });

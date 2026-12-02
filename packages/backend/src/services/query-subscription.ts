@@ -252,12 +252,14 @@ export interface RunQuerySubscriptionOptions {
 }
 
 export interface RunQuerySubscriptionResult {
-  /** Sanitised, expand-hydrated rows ready to ship to the client. */
-  items: any[];
   /** Subscription cache hash — the client subscribes to `query:${hash}`. */
   hash: string;
-  /** Filter-matched row count without limit/offset, for pagination UI. */
-  totalCount: number;
+  /**
+   * The sanitised, expand-hydrated rows and their filter-matched total
+   * (without limit/offset), read when called: call it as the reply goes
+   * out, so a frame the socket was sent before is in them.
+   */
+  answer(): { items: any[]; totalCount: number };
 }
 
 export async function runQuerySubscription(
@@ -281,9 +283,7 @@ export async function runQuerySubscription(
   if (!opts.isSessionCurrent()) {
     throw new ClientError(SESSION_BOUNDARY_ERRORS.changed, 409);
   }
-  // The rows come back read after the count, as the reply goes out: a frame
-  // sent to the socket before then is already in them.
-  const { items, hash, totalCount } = await adapter.subscriptions.subscribe(
+  const { hash, answer } = await adapter.subscriptions.subscribe(
     {
       socketId,
       query,
@@ -298,7 +298,13 @@ export async function runQuerySubscription(
     { force },
   );
 
-  return { items, hash, totalCount: totalCount ?? 0 };
+  return {
+    hash,
+    answer: () => {
+      const { items, totalCount } = answer();
+      return { items, totalCount: totalCount ?? 0 };
+    },
+  };
 }
 
 // ─── runQueryStatic ──────────────────────────────────────────────────────────

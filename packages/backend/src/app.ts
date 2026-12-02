@@ -835,21 +835,15 @@ export async function resyncQueries(
             return () => ({ key: entry.key, hash: null, items, totalCount });
           }
 
-          const { subscriptions } = adapter;
-          if (!subscriptions) return answers[index]!;
-          const { hash, totalCount } = await runQuerySubscription({
+          if (!adapter.subscriptions) return answers[index]!;
+          const { hash, answer } = await runQuerySubscription({
             prep,
             socketId,
             user,
             adapter,
             isSessionCurrent: options.isSessionCurrent,
           });
-          return () => ({
-            key: entry.key,
-            hash,
-            items: subscriptions.rows(socketId, hash),
-            totalCount,
-          });
+          return () => ({ key: entry.key, hash, ...answer() });
         },
       );
     }

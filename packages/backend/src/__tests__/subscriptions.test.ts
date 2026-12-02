@@ -746,7 +746,7 @@ describe("QuerySubscriptionManager", () => {
       manager.unsubscribe("s1", hash);
       release();
 
-      await expect(pending).resolves.toEqual({ hash, items: [] });
+      await expect(pending).resolves.toMatchObject({ hash, items: [] });
       expect(manager.stats).toEqual({ queries: 0, subscribers: 0, sockets: 0 });
     });
 
