@@ -529,7 +529,8 @@ export class ChangeBus {
         if (
           parsed.op === 'update' &&
           (typeof parsed.tenant === 'string') !==
-            (typeof parsed.oldTenant === 'string')
+            (typeof parsed.oldTenant === 'string') &&
+          !tenants.includes('')
         ) {
           tenants.push('');
         }
