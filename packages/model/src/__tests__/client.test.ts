@@ -144,6 +144,8 @@ describe("FrontendAdapter reads and server subscriptions", () => {
 
     await BoundPost.where({ title: "a" }).find();
     await BoundPost.where({ title: "a" }).first();
+    // A bound class's own chain, as useQuery is handed it, asks too.
+    await BoundPost.where({ title: "a" }).withSubscribe!(true).find();
     const chain = adapter.query(BoundPost).where({ title: "a" });
     await chain.withSubscribe!(true).find();
     await chain.withSubscribe!(false).find();
@@ -154,6 +156,6 @@ describe("FrontendAdapter reads and server subscriptions", () => {
     expect(
       get.mock.calls.map((call) => (call as unknown[])[1] as Record<string, unknown>)
         .map((data) => data.__subscribe),
-    ).toEqual([false, false, undefined, false, undefined, false]);
+    ).toEqual([false, false, undefined, undefined, false, undefined, false]);
   });
 });
