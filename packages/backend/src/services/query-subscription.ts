@@ -9,7 +9,7 @@
  *     → { query, countQuery, expandResolved, steps }
  *
  *   runQuerySubscription({ ...prep, socketId, user, force? })
- *     → { items, hash, totalCount }
+ *     → { hash, answer() }, answer() reading { items, totalCount } at the reply
  *
  *   runQueryStatic({ ...prep, user })
  *     → { items, totalCount }

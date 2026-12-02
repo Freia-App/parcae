@@ -3120,6 +3120,63 @@ describe("QuerySubscriptionManager, reads in batches", () => {
     expect(manager.stats).toMatchObject({ queries: 1, subscribers: 1 });
   });
 
+  it("a subscribe waiting its turn when the socket's session ends subscribes nothing", async () => {
+    let counted!: (n: number) => void;
+    let counts = 0;
+    const adapter = {
+      executeSubscriptionCount: () =>
+        ++counts === 1
+          ? new Promise<number>((resolve) => {
+              counted = resolve;
+            })
+          : Promise.resolve(3),
+    };
+    const list = createTrackedQuerySource("task", [row("t1")], {
+      adapter,
+      sql: "held",
+      limit: 1,
+    });
+
+    const first = manager.subscribe({ socketId: "s1", query: list.query, count: list.query });
+    const second = manager.subscribe({ socketId: "s1", query: list.query, count: list.query });
+    await tick();
+    manager.unsubscribeAll("s1");
+    counted(3);
+
+    await expect(first).resolves.toMatchObject({ items: [] });
+    await expect(second).resolves.toMatchObject({ items: [] });
+    expect(manager.stats).toMatchObject({ queries: 0, subscribers: 0 });
+  });
+
+  it("a subscribe waiting its turn when the client closes the list subscribes nothing", async () => {
+    let counted!: (n: number) => void;
+    let counts = 0;
+    const adapter = {
+      executeSubscriptionCount: () =>
+        ++counts === 1
+          ? new Promise<number>((resolve) => {
+              counted = resolve;
+            })
+          : Promise.resolve(3),
+    };
+    const list = createTrackedQuerySource("task", [row("t1")], {
+      adapter,
+      sql: "held",
+      limit: 1,
+    });
+    const { hash } = await manager.subscribe({ socketId: "s0", query: list.query });
+
+    const first = manager.subscribe({ socketId: "s1", query: list.query, count: list.query });
+    const second = manager.subscribe({ socketId: "s1", query: list.query, count: list.query });
+    await tick();
+    manager.unsubscribe("s1", hash);
+    counted(3);
+
+    await expect(first).resolves.toMatchObject({ items: [] });
+    await expect(second).resolves.toMatchObject({ items: [] });
+    expect(manager.stats).toMatchObject({ queries: 1, subscribers: 1 });
+  });
+
   it("a list that selects columns sends only those, with id, on its read and its refresh", async () => {
     const tracked = createTrackedQuerySource("task", [
       row("t1", { status: "open", patient: "p1", note: "private-ish" }),

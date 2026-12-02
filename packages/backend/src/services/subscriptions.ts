@@ -509,6 +509,8 @@ export class QuerySubscriptionManager {
   private creating = new Map<string, Promise<CachedQuery>>();
   /** The subscribe in progress per socket and list, keyed `socket\0hash`. */
   private subscribing = new Map<string, Promise<void>>();
+  /** Lists a client closed while a subscribe to them was in progress. */
+  private closes = new Map<string, number>();
   private socketQueries = new Map<string, Set<string>>();
   private socketGenerations = new Map<string, number>();
   private pendingSockets = new Map<string, number>();
@@ -605,52 +607,58 @@ export class QuerySubscriptionManager {
     // One subscribe at a time per socket and list: one that overlapped
     // another would skip the room the other had not joined yet, and the
     // other failing would release this one's subscription with its own.
-    const turnKey = `${socketId}\0${hash}`;
-    const ahead = this.subscribing.get(turnKey);
+    const key = turnKey(socketId, hash);
+    const ahead = this.subscribing.get(key);
+    const closesBefore = this.closes.get(key) ?? 0;
     let endTurn!: () => void;
     const turn = new Promise<void>((resolve) => {
       endTurn = resolve;
     });
-    this.subscribing.set(turnKey, turn);
-    const release = () => {
-      endTurn();
-      if (this.subscribing.get(turnKey) === turn) this.subscribing.delete(turnKey);
-    };
-    if (ahead) await ahead;
-
-    // Per-socket cap enforced BEFORE the cache lookup so a socket
-    // can't unlock new subscriptions by re-requesting an already-
-    // cached hash. The cap is on the socket's distinct-hash set
-    // size, not on the cached query's total subscribers — sharing a
-    // query across many sockets is fine and intentional.
-    let socketHashes = this.socketQueries.get(socketId);
-    const alreadySubscribed = socketHashes?.has(hash) ?? false;
-    if (
-      !alreadySubscribed &&
-      (socketHashes?.size ?? 0) >= this.maxSubscriptionsPerSocket
-    ) {
-      log.warn(
-        "subscriptions: socket hit the subscription cap, refusing new query",
-        { socket: socketId, cap: this.maxSubscriptionsPerSocket, model: modelType },
-      );
-      release();
-      return unanswered(hash);
-    }
-
-    const reserved = !alreadySubscribed;
-    if (reserved) {
-      if (!socketHashes) {
-        socketHashes = new Set();
-        this.socketQueries.set(socketId, socketHashes);
-      }
-      socketHashes.add(hash);
-    }
+    this.subscribing.set(key, turn);
+    // Pending from arrival, so the socket's generation is kept for a
+    // subscribe still waiting its turn.
     this.pendingSockets.set(
       socketId,
       (this.pendingSockets.get(socketId) ?? 0) + 1,
     );
 
+    let reserved = false;
     try {
+      if (ahead) await ahead;
+      if (
+        (this.socketGenerations.get(socketId) ?? 0) !== socketGeneration ||
+        (this.closes.get(key) ?? 0) !== closesBefore
+      ) {
+        return unanswered(hash);
+      }
+
+      // Per-socket cap enforced BEFORE the cache lookup so a socket
+      // can't unlock new subscriptions by re-requesting an already-
+      // cached hash. The cap is on the socket's distinct-hash set
+      // size, not on the cached query's total subscribers — sharing a
+      // query across many sockets is fine and intentional.
+      let socketHashes = this.socketQueries.get(socketId);
+      const alreadySubscribed = socketHashes?.has(hash) ?? false;
+      if (
+        !alreadySubscribed &&
+        (socketHashes?.size ?? 0) >= this.maxSubscriptionsPerSocket
+      ) {
+        log.warn(
+          "subscriptions: socket hit the subscription cap, refusing new query",
+          { socket: socketId, cap: this.maxSubscriptionsPerSocket, model: modelType },
+        );
+        return unanswered(hash);
+      }
+
+      reserved = !alreadySubscribed;
+      if (reserved) {
+        if (!socketHashes) {
+          socketHashes = new Set();
+          this.socketQueries.set(socketId, socketHashes);
+        }
+        socketHashes.add(hash);
+      }
+
       let cached = this.queries.get(hash);
       let created = false;
       if (!cached) {
@@ -723,10 +731,14 @@ export class QuerySubscriptionManager {
         answer: () => this._answer(socketId, answered, totalCount),
       };
     } catch (err) {
-      if (reserved) this._releaseReservation(socketId, hash);
+      if (reserved) this._leave(socketId, hash);
       throw err;
     } finally {
-      release();
+      endTurn();
+      if (this.subscribing.get(key) === turn) {
+        this.subscribing.delete(key);
+        this.closes.delete(key);
+      }
       const pending = (this.pendingSockets.get(socketId) ?? 1) - 1;
       if (pending > 0) this.pendingSockets.set(socketId, pending);
       else {
@@ -757,10 +769,6 @@ export class QuerySubscriptionManager {
         ? items.length
         : Math.max(items.length, counted),
     };
-  }
-
-  private _releaseReservation(socketId: string, hash: string): void {
-    this.unsubscribe(socketId, hash);
   }
 
   private async _createCached(opts: {
@@ -880,6 +888,15 @@ export class QuerySubscriptionManager {
   // ── Unsubscribe ────────────────────────────────────────────────────
 
   unsubscribe(socketId: string, hash: string): void {
+    const key = turnKey(socketId, hash);
+    // A subscribe to this list still waiting its turn sees it was closed.
+    if (this.subscribing.has(key)) {
+      this.closes.set(key, (this.closes.get(key) ?? 0) + 1);
+    }
+    this._leave(socketId, hash);
+  }
+
+  private _leave(socketId: string, hash: string): void {
     const hashes = this.socketQueries.get(socketId);
     hashes?.delete(hash);
     if (hashes?.size === 0) this.socketQueries.delete(socketId);
@@ -1611,6 +1628,10 @@ export class QuerySubscriptionManager {
       sockets: this.socketQueries.size,
     };
   }
+}
+
+function turnKey(socketId: string, hash: string): string {
+  return `${socketId}\0${hash}`;
 }
 
 function unanswered(hash: string): SubscribeResult {

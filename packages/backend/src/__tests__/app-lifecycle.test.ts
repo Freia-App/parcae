@@ -728,7 +728,7 @@ describe("resyncQueries across a session boundary", () => {
           subscribed.push(socketId);
           // The boundary lands while the first entry is subscribing.
           current = false;
-          return { hash: "h", items: [] };
+          return { hash: "h", items: [], answer: () => ({ items: [] }) };
         }),
       },
     };
