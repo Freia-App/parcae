@@ -66,6 +66,7 @@ import {
   hydrateExpansions,
   parseExpandSpecs,
   projectForWire,
+  selectedColumns,
   validateExpandSpecs,
   type ResolvedExpand,
 } from "./hydrate-expansions";
@@ -93,7 +94,7 @@ export interface PrepareClientQueryOptions {
 export interface PreparedClientQuery {
   /** SQL-replayable chain — expand steps stripped. */
   query: QueryChain<any>;
-  /** Parallel count chain — expand + limit/offset steps stripped. */
+  /** Count chain: expand and limit/offset steps stripped. */
   countQuery: QueryChain<any>;
   /** Resolved expand projections, frozen by `validateExpandSpecs`. */
   expandResolved: readonly ResolvedExpand[];
@@ -111,6 +112,8 @@ export interface PreparedClientQuery {
   tenant: string | null;
   /** The other tables the read scope declared it reads (`readsTables`). */
   reads: readonly string[];
+  /** The columns the read's `select` named, with `id`; null for every column. */
+  columns: ReadonlySet<string> | null;
 }
 
 /**
@@ -145,6 +148,30 @@ function ensureIdSelected(steps: any[]): any[] {
   });
 }
 
+/**
+ * End a sort of plain columns with `id`, in the last key's direction, so
+ * rows that tie keep one order and a change to a row that does not touch
+ * the sort is placed without re-reading the list (`change-router`). A
+ * sort the list plan cannot read (knex's spec list, a search's rank) is
+ * left as it is, and so is a list with no sort.
+ */
+function endSortWithId(steps: any[]): any[] {
+  const sorts = steps.filter(
+    (s) => s?.method === "orderBy" && s.args?.[0] !== false,
+  );
+  if (sorts.length === 0 || steps.some((s) => s?.method === "search")) {
+    return steps;
+  }
+  const plain = ([column, order = "asc", ...rest]: unknown[]) =>
+    rest.length === 0 &&
+    typeof column === "string" &&
+    ["asc", "desc"].includes(String(order).toLowerCase());
+  if (!sorts.every((s) => Array.isArray(s.args) && plain(s.args))) return steps;
+  if (sorts.some((s) => s.args[0] === "id")) return steps;
+  const order = sorts[sorts.length - 1].args[1] ?? "asc";
+  return [...steps, { method: "orderBy", args: ["id", order] }];
+}
+
 export function prepareClientQuery(
   opts: PrepareClientQueryOptions,
 ): PreparedClientQuery {
@@ -164,15 +191,17 @@ export function prepareClientQuery(
     modelByType,
     ctx,
   );
-  const steps = ensureIdSelected(
-    expandResolved.length > 0 ? stripExpandSteps(normalised) : normalised,
+  const steps = endSortWithId(
+    ensureIdSelected(
+      expandResolved.length > 0 ? stripExpandSteps(normalised) : normalised,
+    ),
   );
 
   const denied = deniedFields(ModelClass, ctx);
   const query = adapter.queryFromClient(ModelClass, scopeResult, steps, ctx);
 
-  // Parallel count query — same filters, no limit/offset — so clients
-  // can render the full result-set size, not the current page size.
+  // Count query, same filters with no limit/offset, so clients can
+  // render the full result-set size, not the current page size.
   const stepsWithoutPagination = steps.filter(
     (s: any) => s?.method !== "limit" && s?.method !== "offset",
   );
@@ -191,6 +220,7 @@ export function prepareClientQuery(
     denied,
     tenant: tenantPinOf(scopeResult as ScopeResult),
     reads: tablesReadBy(scopeResult as ScopeResult),
+    columns: selectedColumns(steps),
   };
 }
 
@@ -243,22 +273,32 @@ export async function runQuerySubscription(
     );
   }
 
-  const { query, countQuery, expandResolved, steps, tenant, reads } = prep;
+  const { query, countQuery, expandResolved, steps, tenant, reads, columns } =
+    prep;
 
   // Synchronous up to `subscribe` reading the socket's generation, so a
   // boundary after this check is still caught by the manager's own fence.
   if (!opts.isSessionCurrent()) {
     throw new ClientError(SESSION_BOUNDARY_ERRORS.changed, 409);
   }
-  const [sub, totalCount] = await Promise.all([
-    adapter.subscriptions.subscribe(
-      { socketId, query, expand: expandResolved, steps, user, tenant, reads },
-      { force },
-    ),
-    adapter.executeSubscriptionCount(countQuery),
-  ]);
+  // The rows come back read after the count, as the reply goes out: a frame
+  // sent to the socket before then is already in them.
+  const { items, hash, totalCount } = await adapter.subscriptions.subscribe(
+    {
+      socketId,
+      query,
+      expand: expandResolved,
+      steps,
+      user,
+      tenant,
+      reads,
+      columns,
+      count: countQuery,
+    },
+    { force },
+  );
 
-  return { items: [...sub.items], hash: sub.hash, totalCount };
+  return { items, hash, totalCount: totalCount ?? 0 };
 }
 
 // ─── runQueryStatic ──────────────────────────────────────────────────────────
@@ -290,7 +330,7 @@ export async function runQueryStatic(
   opts: RunQueryStaticOptions,
 ): Promise<RunQueryStaticResult> {
   const { prep, user } = opts;
-  const { query, countQuery, expandResolved } = prep;
+  const { query, countQuery, expandResolved, columns } = prep;
 
   const [rawItems, totalCount] = await Promise.all([
     query.find(),
@@ -302,7 +342,7 @@ export async function runQueryStatic(
   // privateFields; the fallback covers test fixtures and oddball
   // model implementations that don't define sanitize.
   const items = await Promise.all(
-    rawItems.map((model) => projectForWire(model, user)),
+    rawItems.map((model) => projectForWire(model, user, columns)),
   );
 
   if (expandResolved.length > 0) {

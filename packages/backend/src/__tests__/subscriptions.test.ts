@@ -121,12 +121,16 @@ function createTrackedQuerySource(
     /** Holds the nth find after it has read its rows, until the promise settles. */
     holdFind?: (n: number) => Promise<void> | undefined;
     schema?: Record<string, unknown>;
+    /** The limit knex holds for the query, as a client query always has. */
+    limit?: number;
   } = {},
 ) {
   let currentResults = initialResults;
   let nextFirstError: Error | null = null;
   // Rows that pass the query's filter without being on the page it shows.
   let offPage: string[] = [];
+  // `find`: whole-list reads; `first`: scoped reads by id (an insert probe,
+  // a row refresh), with the ids each named.
   const calls = { find: 0, first: [] as Array<string | string[] | null> };
   const wrap = (item: Record<string, any>) => ({
     __data: item,
@@ -144,30 +148,30 @@ function createTrackedQuerySource(
       clearLimit: () => chain,
       clone: () => makeChain(id),
       exec: () => ({
+        _single: { limit: options.limit },
         toSQL: () => ({
           sql: options.sql ?? `SELECT * FROM ${modelType}s`,
           bindings: [],
         }),
       }),
       find: async () => {
+        if (id !== null) {
+          calls.first.push(id);
+          if (nextFirstError) {
+            const error = nextFirstError;
+            nextFirstError = null;
+            throw error;
+          }
+          const ids = Array.isArray(id) ? id : [id];
+          return [
+            ...currentResults.filter((row) => ids.includes(row.id)),
+            ...ids.filter((i) => offPage.includes(i)).map((i) => ({ id: i })),
+          ].map(wrap);
+        }
         calls.find++;
         const results = currentResults;
         await options.holdFind?.(calls.find);
         return results.map(wrap);
-      },
-      first: async () => {
-        calls.first.push(id);
-        if (nextFirstError) {
-          const error = nextFirstError;
-          nextFirstError = null;
-          throw error;
-        }
-        const ids = Array.isArray(id) ? id : [id];
-        const offPageId = ids.find((i) => i !== null && offPage.includes(i));
-        const item =
-          currentResults.find((row) => ids.includes(row.id)) ??
-          (offPageId ? { id: offPageId } : undefined);
-        return item ? wrap(item) : null;
       },
       where: (field: string, value: unknown) =>
         field === "id" ? makeChain(String(value)) : chain,
@@ -1100,7 +1104,7 @@ describe("QuerySubscriptionManager", () => {
       });
       await tick();
 
-      expect(tracked.calls).toEqual({ find: 1, first: ["p1"] });
+      expect(tracked.calls).toEqual({ find: 1, first: [["p1"]] });
       expect(emitted[0]!.data).toEqual({
         ops: [
           {
@@ -1243,7 +1247,7 @@ describe("QuerySubscriptionManager", () => {
       });
       await tick();
 
-      expect(tracked.calls).toEqual({ find: 2, first: ["p1"] });
+      expect(tracked.calls).toEqual({ find: 2, first: [["p1"]] });
       expect(emitted[0]!.data.ops).toEqual([{ op: "remove", id: "p1" }]);
     });
 
@@ -1346,7 +1350,7 @@ describe("QuerySubscriptionManager", () => {
       });
       await tick();
 
-      expect(tracked.calls).toEqual({ find: 1, first: ["p1"] });
+      expect(tracked.calls).toEqual({ find: 1, first: [["p1"]] });
     });
 
     it("falls back to a full query when a targeted row read fails", async () => {
@@ -1365,7 +1369,7 @@ describe("QuerySubscriptionManager", () => {
       });
       await tick();
 
-      expect(tracked.calls).toEqual({ find: 2, first: ["p1"] });
+      expect(tracked.calls).toEqual({ find: 2, first: [["p1"]] });
       expect(emitted[0]!.data.ops[0].patch).toEqual([
         { op: "replace", path: "/name", value: "A2" },
       ]);
@@ -2307,16 +2311,18 @@ describe("QuerySubscriptionManager — a change reaches only the lists it can ch
     );
   });
 
-  /** The stored rows `readRowOnWrite` answers from, and every id it was asked for. */
+  /** The stored rows `readRowsOnWrite` answers from, and every read's ids. */
   function storedRows(rows: Record<string, Record<string, unknown>>) {
-    const asked: string[] = [];
+    const asked: string[][] = [];
     return {
       asked,
       rows,
       adapter: {
-        readRowOnWrite: async (_type: string, id: string) => {
-          asked.push(id);
-          return rows[id] ?? null;
+        readRowsOnWrite: async (_type: string, ids: string[]) => {
+          asked.push(ids);
+          return new Map(
+            ids.filter((id) => rows[id]).map((id) => [id, rows[id]!]),
+          );
         },
       },
     };
@@ -2479,7 +2485,7 @@ describe("QuerySubscriptionManager — a change reaches only the lists it can ch
       changedFields: [],
     });
     await tick();
-    expect(stored.asked).toEqual(["t9"]);
+    expect(stored.asked).toEqual([["t9"]]);
     expect([forP1.calls, forP2.calls, open.calls]).toEqual([
       { find: 1, first: [] },
       { find: 1, first: [] },
@@ -2501,9 +2507,9 @@ describe("QuerySubscriptionManager — a change reaches only the lists it can ch
       changedFields: [],
     });
     await tick();
-    expect(stored.asked).toEqual(["t9", "t1"]);
+    expect(stored.asked).toEqual([["t9"], ["t1"]]);
     expect([forP1.calls, forP2.calls, open.calls]).toEqual([
-      { find: 1, first: ["t1"] },
+      { find: 1, first: [["t1"]] },
       { find: 1, first: [] },
       { find: 1, first: [["t9"]] },
     ]);
@@ -2620,7 +2626,7 @@ describe("QuerySubscriptionManager — a change reaches only the lists it can ch
     });
     await tick();
 
-    expect(stored.asked).toEqual(["r1"]);
+    expect(stored.asked).toEqual([["r1"]]);
     expect(
       Object.fromEntries(
         Object.entries(sources).map(([name, source]) => [
@@ -2942,7 +2948,7 @@ describe("QuerySubscriptionManager — a change reaches only the lists it can ch
     const lists = ["p1", "p2"].map((patient) =>
       createTrackedQuerySource("task", [], {
         adapter: {
-          readRowOnWrite: async () => {
+          readRowsOnWrite: async () => {
             throw new Error("connection reset");
           },
         },
@@ -2967,8 +2973,142 @@ describe("QuerySubscriptionManager — a change reaches only the lists it can ch
     await tick();
 
     expect(lists.map((list) => list.calls)).toEqual([
-      { find: 1, first: ["t5"] },
-      { find: 1, first: ["t5"] },
+      { find: 1, first: [["t5"]] },
+      { find: 1, first: [["t5"]] },
+    ]);
+  });
+});
+
+describe("QuerySubscriptionManager, reads in batches", () => {
+  let emitted: Array<{ socketId: string; event: string; data: any }>;
+  let manager: QuerySubscriptionManager;
+
+  beforeEach(() => {
+    emitted = [];
+    manager = new QuerySubscriptionManager(
+      (socketId, event, data) => {
+        emitted.push({ socketId, event, data });
+      },
+      { debounceMs: 0, maxWaitMs: 0 },
+    );
+  });
+
+  const update = (id: string, changedFields = ["status"]): Change => ({
+    table: "tasks",
+    op: "update",
+    id,
+    changedFields,
+  });
+
+  it("rows that change together are read in one query for every list that might hold them", async () => {
+    const asked: string[][] = [];
+    // Another patient's tasks: both lists rule every one out on that read.
+    const stored: Record<string, Record<string, unknown>> = {
+      t1: { id: "t1", patient: "p3", status: "open" },
+      t2: { id: "t2", patient: "p3", status: "open" },
+      t3: { id: "t3", patient: "p4", status: "open" },
+    };
+    const adapter = {
+      readRowsOnWrite: async (_type: string, ids: string[]) => {
+        asked.push(ids);
+        return new Map(ids.map((id) => [id, stored[id]!]));
+      },
+    };
+    const lists = ["p1", "p2"].map((patient) =>
+      createTrackedQuerySource("task", [], { adapter, sql: patient }),
+    );
+    for (const [i, list] of lists.entries()) {
+      await manager.subscribe({
+        socketId: `s${i}`,
+        query: list.query,
+        tenant: "a",
+        steps: [{ method: "where", args: ["patient", `p${i + 1}`] }],
+      });
+    }
+
+    for (const id of ["t1", "t2", "t3"]) manager.onModelChange("task", update(id));
+    await tick();
+
+    expect(asked).toEqual([["t1", "t2", "t3"]]);
+    expect(lists.map((list) => list.calls)).toEqual([
+      { find: 1, first: [] },
+      { find: 1, first: [] },
+    ]);
+  });
+
+  it("the rows waiting behind a refresh are read in one query", async () => {
+    const tracked = createTrackedQuerySource("task", [
+      row("t1", { status: "open" }),
+      row("t2", { status: "open" }),
+      row("t3", { status: "open" }),
+    ]);
+    await manager.subscribe({ socketId: "s1", query: tracked.query });
+    tracked.setResults([
+      row("t1", { status: "done" }),
+      row("t2", { status: "waiting" }),
+      row("t3", { status: "open" }),
+    ]);
+
+    // The first change starts a refresh; the two behind it wait for it.
+    manager.onModelChange("task", update("t1"));
+    manager.onModelChange("task", update("t2"));
+    manager.onModelChange("task", update("t3"));
+    await tick();
+
+    expect(tracked.calls).toEqual({ find: 1, first: [["t1"], ["t2", "t3"]] });
+    expect(emitted.map((entry) => entry.data)).toEqual([
+      { ops: [{ op: "update", id: "t1", patch: [{ op: "replace", path: "/status", value: "done" }] }] },
+      { ops: [{ op: "update", id: "t2", patch: [{ op: "replace", path: "/status", value: "waiting" }] }] },
+    ]);
+  });
+
+  it("a first read under its limit with no offset is whole and is not counted", async () => {
+    let counts = 0;
+    const adapter = {
+      executeSubscriptionCount: async () => {
+        counts++;
+        return 40;
+      },
+    };
+    const open = (sql: string, limit: number, results = [row("t1"), row("t2")]) => {
+      const list = createTrackedQuerySource("task", results, { adapter, sql, limit });
+      return { query: list.query, count: list.query };
+    };
+    const totals: Array<number | undefined> = [];
+    const read = async (socketId: string, list: ReturnType<typeof open>) => {
+      totals.push((await manager.subscribe({ socketId, ...list })).totalCount);
+      return counts;
+    };
+
+    const under = open("under", 25);
+    expect(await read("s1", under)).toBe(0);
+    // A list another screen already holds is counted.
+    expect(await read("s2", under)).toBe(1);
+    // A full page may have more rows behind it.
+    expect(await read("s1", open("full", 2))).toBe(2);
+    expect(await read("s1", open("paged OFFSET 25", 25, [row("t3")]))).toBe(3);
+    expect(totals).toEqual([2, 40, 40, 40]);
+  });
+
+  it("a list that selects columns sends only those, with id, on its read and its refresh", async () => {
+    const tracked = createTrackedQuerySource("task", [
+      row("t1", { status: "open", patient: "p1", note: "private-ish" }),
+    ]);
+    const { items } = await manager.subscribe({
+      socketId: "s1",
+      query: tracked.query,
+      columns: new Set(["id", "status", "patient"]),
+    });
+    tracked.setResults([
+      row("t1", { status: "done", patient: "p1", note: "changed" }),
+    ]);
+
+    manager.onModelChange("task", update("t1", ["status", "note"]));
+    await tick();
+
+    expect(items).toEqual([{ id: "t1", status: "open", patient: "p1" }]);
+    expect(emitted.map((entry) => entry.data.ops)).toEqual([
+      [{ op: "update", id: "t1", patch: [{ op: "replace", path: "/status", value: "done" }] }],
     ]);
   });
 });

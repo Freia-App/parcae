@@ -89,6 +89,20 @@ describe("projectForWire", () => {
       $file: "file-1",
     });
   });
+
+  it("keeps only the selected columns, with id, type and their ref ids", async () => {
+    const asset = AssetModel.hydrate({} as any, {
+      id: "asset-1",
+      name: "Scan",
+      file: "file-1",
+      owner: "user-1",
+    });
+
+    const row = await projectForWire(asset, null, new Set(["id", "file"]));
+
+    expect(Object.keys(row).sort()).toEqual(["$file", "file", "id", "type"]);
+    expect(row).toMatchObject({ id: "asset-1", file: "file-1", $file: "file-1" });
+  });
 });
 
 // ─── parseExpandSpecs ────────────────────────────────────────────────────────

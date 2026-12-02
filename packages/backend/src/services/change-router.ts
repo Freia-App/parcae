@@ -30,6 +30,8 @@ export interface ListPlan {
    */
   readColumns: ReadonlyMap<string, ReadonlySet<string>>;
   hasLimit: boolean;
+  /** The most rows the list reads, when its query names a number; else null. */
+  limit: number | null;
   hasOffset: boolean;
   hasOpaqueOrder: boolean;
   hasStableOrder: boolean;
@@ -145,6 +147,9 @@ export function listPlan(
 ): ListPlan {
   const orderFields = new Set<string>();
   const hasLimit = /\blimit\b/i.test(sql);
+  // Knex keeps a builder's limit here; a client query always has one.
+  const limit = (query.exec?.() as { _single?: { limit?: unknown } } | undefined)
+    ?._single?.limit;
   let hasOffset = /\boffset\b/i.test(sql);
   for (const step of steps ?? []) {
     if (step.method === "offset" && Number(step.args[0]) > 0) hasOffset = true;
@@ -195,6 +200,7 @@ export function listPlan(
     reads: tables,
     readColumns,
     hasLimit,
+    limit: typeof limit === "number" ? limit : null,
     hasOffset,
     hasOpaqueOrder,
     hasStableOrder:
