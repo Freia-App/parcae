@@ -1023,15 +1023,8 @@ export class QuerySubscriptionManager {
   ): Promise<void> {
     const row = await this._readRow(absent[0]!.query, modelType, change.id);
     for (const cached of absent) {
-      let rejected = row === null;
-      try {
-        if (row) rejected = !cached.dependency.admits(row);
-      } catch (err) {
-        log.warn("subscriptions: in-memory filter threw; re-checking the list", {
-          hash: cached.hash,
-          error: err,
-        });
-      }
+      const rejected =
+        row === null || (row !== undefined && !cached.dependency.admits(row));
       if (rejected && this._mayRuleOut(cached, change)) continue;
       this._scheduleChange(cached, change);
     }

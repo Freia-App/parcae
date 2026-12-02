@@ -129,13 +129,6 @@ export function createTriggerSql(table: string, tenantColumn?: string): string {
     FOR EACH ROW EXECUTE FUNCTION ${TRIGGER_FUNCTION_NAME}(${args})`;
 }
 
-interface ChangeTriggerTables {
-  knex: any;
-  tables: string[];
-  /** The tenant column, and the tables among `tables` that have it. */
-  tenant?: { column: string; tables: readonly string[] };
-}
-
 /**
  * Install the trigger function + per-table trigger via the given
  * knex instance. Idempotent — safe to call multiple times.
@@ -143,9 +136,12 @@ interface ChangeTriggerTables {
  * Trigger installation is part of the realtime contract. Failures propagate
  * so an app cannot start while silently missing its only change source.
  */
-export async function ensureChangeTriggers(
-  opts: ChangeTriggerTables,
-): Promise<void> {
+export async function ensureChangeTriggers(opts: {
+  knex: any;
+  tables: string[];
+  /** The tenant column, and the tables among `tables` that have it. */
+  tenant?: { column: string; tables: readonly string[] };
+}): Promise<void> {
   if (opts.tables.length === 0) return;
 
   await opts.knex.raw(triggerFunctionSql());

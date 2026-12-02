@@ -515,13 +515,15 @@ export class ChangeBus {
         changedFields,
       };
       if ('tenant' in parsed || 'oldTenant' in parsed) {
-        change.tenants = Array.from(
-          new Set(
-            [parsed.tenant, parsed.oldTenant].filter(
-              (tenant): tenant is string => typeof tenant === 'string',
-            ),
-          ),
-        );
+        const tenants: string[] = [];
+        if (typeof parsed.tenant === 'string') tenants.push(parsed.tenant);
+        if (
+          typeof parsed.oldTenant === 'string' &&
+          parsed.oldTenant !== parsed.tenant
+        ) {
+          tenants.push(parsed.oldTenant);
+        }
+        change.tenants = tenants;
       }
       return change;
     } catch {

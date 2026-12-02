@@ -1033,7 +1033,7 @@ export function createApp(config: AppConfig): ParcaeApp {
         read: readDb,
         write: writeDb,
         maxClientQueryLimit: config.maxClientQueryLimit,
-        ...(config.tenantColumn ? { tenantColumn: config.tenantColumn } : {}),
+        tenantColumn: config.tenantColumn,
       });
       adapter.registerModels(models);
       Model.use(adapter);
