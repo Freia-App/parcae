@@ -907,17 +907,27 @@ export class BackendAdapter implements ModelAdapter {
   }
 
   /**
-   * @internal One stored row by id on the primary, unscoped and as the
-   * database holds it. The subscription manager reads a changed row once to
-   * rule out the lists whose own filters reject it; it never reaches a client.
+   * @internal Stored rows by id on the primary, unscoped and as the database
+   * holds them; an id with no row is left out. The subscription manager reads
+   * changed rows to rule out the lists whose own filters reject them; they
+   * never reach a client.
    */
-  async readRowOnWrite(
+  async readRowsOnWrite(
     type: string,
-    id: string,
-  ): Promise<Record<string, unknown> | null> {
+    ids: string[],
+  ): Promise<Map<string, Record<string, unknown>>> {
     const modelClass = this._models.get(type);
-    if (!modelClass) throw new Error(`readRowOnWrite: unknown model "${type}"`);
-    return (await this.write(tableName(modelClass)).where("id", id).first()) ?? null;
+    if (!modelClass) throw new Error(`readRowsOnWrite: unknown model "${type}"`);
+    const rows = new Map<string, Record<string, unknown>>();
+    const unique = [...new Set(ids)];
+    // Under Postgres's bind limit, however many rows change at once.
+    for (let at = 0; at < unique.length; at += 1_000) {
+      const chunk = unique.slice(at, at + 1_000);
+      for (const row of await this.write(tableName(modelClass)).whereIn("id", chunk)) {
+        rows.set(String(row.id), row);
+      }
+    }
+    return rows;
   }
 
   /** @internal Execute a compiled subscription query on the primary. */
@@ -1056,7 +1066,7 @@ export class BackendAdapter implements ModelAdapter {
   ]);
 
   /** Cap on client-sent __query steps: bounds replay work per request. */
-  private static MAX_CLIENT_STEPS = 100;
+  static readonly MAX_CLIENT_STEPS = 100;
 
   /** Cap on whereIn / whereNotIn value arrays: bounds SQL size. */
   private static MAX_CLIENT_IN_VALUES = 10_000;

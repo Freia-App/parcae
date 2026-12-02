@@ -265,10 +265,16 @@ export function getWireRefId(row: WireRow, refField: string): string | null {
   return null;
 }
 
-/** Sanitize one model and stamp raw companions for every visible ref field. */
+/**
+ * Sanitize one model and stamp raw companions for every visible ref field.
+ * With `columns` (a read's `select`), the row keeps only those, `id`, `type`
+ * and their ref companions: a column the read left out would otherwise go
+ * out as the model's default, and a default timestamp differs on every read.
+ */
 export async function projectForWire(
   item: unknown,
   user: { id: string } | null | undefined,
+  columns: ReadonlySet<string> | null = null,
 ): Promise<WireRow> {
   // boundary: query rows are Model instances, with plain test doubles allowed.
   const model = item as {
@@ -281,13 +287,38 @@ export async function projectForWire(
       ? await model.sanitize(user ?? undefined)
       : (model?.__data ?? (item as WireRow));
   const schema = model?.constructor?.__schema;
-  if (!schema) return row;
-  for (const [field, column] of Object.entries(schema)) {
-    if (typeof column !== "object" || column.kind !== "ref") continue;
-    if (!Object.prototype.hasOwnProperty.call(row, field)) continue;
-    row[`$${field}`] = getWireRefId(row, field);
+  if (schema) {
+    for (const [field, column] of Object.entries(schema)) {
+      if (typeof column !== "object" || column.kind !== "ref") continue;
+      if (!Object.prototype.hasOwnProperty.call(row, field)) continue;
+      row[`$${field}`] = getWireRefId(row, field);
+    }
+  }
+  if (columns) {
+    for (const key of Object.keys(row)) {
+      const column = key.startsWith("$") ? key.slice(1) : key;
+      if (key !== "id" && key !== "type" && !columns.has(column)) delete row[key];
+    }
   }
   return row;
+}
+
+/**
+ * The columns a read's `select` steps named, with `id`; null when it named
+ * none or `*`, so every column goes.
+ */
+export function selectedColumns(
+  steps: readonly { method: string; args?: unknown[] }[],
+): ReadonlySet<string> | null {
+  let columns: Set<string> | null = null;
+  for (const step of steps) {
+    if (step.method !== "select") continue;
+    for (const arg of (step.args ?? []).flat()) {
+      if (arg === "*") return null;
+      if (typeof arg === "string") (columns ??= new Set(["id"])).add(arg);
+    }
+  }
+  return columns;
 }
 
 /**

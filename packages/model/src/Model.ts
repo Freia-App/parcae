@@ -372,6 +372,7 @@ function lazyQuery<T extends Model>(
   steps: any[] = [],
   keySteps: any[] = [],
   capturedAdapter: ModelAdapter | null = getBoundAdapter(modelClass),
+  subscribe?: boolean,
 ): QueryChain<WithRefs<T>> {
   const chain: any = {};
 
@@ -382,8 +383,12 @@ function lazyQuery<T extends Model>(
         [...steps, { method, args }],
         [...keySteps, { method, args: serializeLazyQueryArgs(args) }],
         capturedAdapter,
+        subscribe,
       );
   }
+  // How the read is held, not what it reads: kept out of the steps.
+  chain.withSubscribe = (next: boolean) =>
+    lazyQuery(modelClass, steps, keySteps, capturedAdapter, next);
 
   const resolve = async (): Promise<QueryChain<WithRefs<T>>> => {
     const adapter =
@@ -394,7 +399,7 @@ function lazyQuery<T extends Model>(
     for (const step of steps) {
       q = (q as any)[step.method](...step.args);
     }
-    return q;
+    return subscribe === undefined ? q : (q.withSubscribe?.(subscribe) ?? q);
   };
 
   chain.find = async () => (await resolve()).find();

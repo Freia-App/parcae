@@ -35,6 +35,7 @@ import {
 import fastJsonPatch from "fast-json-patch";
 import type { Operation } from "fast-json-patch";
 import type { ReadScope } from "./field-policy";
+import { RefLoader } from "./ref-loader";
 import {
   getWireRefId,
   hydrateExpansions,
@@ -83,6 +84,8 @@ interface CachedQuery {
    * expansions — identical to the no-expand emit path.
    */
   expand: readonly ResolvedExpand[];
+  /** The columns its `select` named, with `id`: each row it sends keeps only those. */
+  columns: ReadonlySet<string> | null;
   /**
    * Iteration order of this Map IS the order rows came back from the
    * DB on the last re-eval (and therefore matches the orderBy spec
@@ -168,6 +171,34 @@ interface SubscriptionOptions {
   tenant?: string | null;
   /** The other tables the read scope declared it reads (`readsTables`). */
   reads?: readonly string[];
+  /** The columns its `select` named, with `id`; null or absent for every column. */
+  columns?: ReadonlySet<string> | null;
+  /**
+   * The list's count, without limit or offset. Given, the answer carries
+   * the total; a fresh first read under its limit with no offset is whole
+   * and needs no count.
+   */
+  count?: QueryChain<any>;
+}
+
+export interface ListAnswer {
+  items: Record<string, any>[];
+  totalCount?: number;
+}
+
+export interface SubscribeResult {
+  hash: string;
+  items: Record<string, any>[];
+  /**
+   * The list's rows as of the call, with its total as counted. Call it
+   * as the reply goes out: a frame the socket was sent before is in the
+   * rows, and every later one reaches the socket after the reply. `items`
+   * were read earlier and would put an older copy back over such a frame.
+   * A client applies the reply before a later frame only when each message
+   * is its own task, as a browser's or React Native's WebSocket delivers
+   * it; long polling delivers a batch in one.
+   */
+  answer(): ListAnswer;
 }
 
 interface SubscribeExtraOptions {
@@ -469,14 +500,18 @@ const DEFAULT_MAX_SUBSCRIPTIONS_PER_SOCKET = 500;
 const DEFAULT_DEBOUNCE_MS = 25;
 const DEFAULT_MAX_WAIT_MS = 100;
 const DEFAULT_REEVAL_CONCURRENCY = 8;
-// Bindings in one insert probe; a bigger burst re-runs the list instead.
-const MAX_INSERT_PROBE_IDS = 1_000;
+// Bindings in one scoped row read (an insert probe, a row refresh); a bigger
+// burst re-runs the list instead.
+const MAX_ROW_READ_IDS = 1_000;
 
 const EMPTY_EXPAND: readonly ResolvedExpand[] = Object.freeze([]);
 
 export class QuerySubscriptionManager {
   private queries = new Map<string, CachedQuery>();
   private creating = new Map<string, Promise<CachedQuery>>();
+  private subscribing = new Map<string, Promise<void>>();
+  /** Lists a client closed while a subscribe to them was in progress. */
+  private closes = new Map<string, number>();
   private socketQueries = new Map<string, Set<string>>();
   private socketGenerations = new Map<string, number>();
   private pendingSockets = new Map<string, number>();
@@ -500,6 +535,8 @@ export class QuerySubscriptionManager {
    * Field-aware projection filtering remains a follow-up.
    */
   private expandTargetIndex = new Map<string, Set<string>>();
+  /** Per adapter: the changed rows of one tick are read together, per model. */
+  private rowLoaders = new WeakMap<object, RefLoader>();
 
   private emitToSocket: EmitToSocket;
   private emitToRoom: EmitToRoom | null;
@@ -554,7 +591,7 @@ export class QuerySubscriptionManager {
   async subscribe(
     opts: SubscriptionOptions,
     extra: SubscribeExtraOptions = {},
-  ): Promise<{ hash: string; items: Record<string, any>[] }> {
+  ): Promise<SubscribeResult> {
     const { socketId, query, steps } = opts;
     const user: SanitizerUser = opts.user ? dateSafeClone(opts.user) : null;
     const tenant = opts.tenant ?? null;
@@ -568,38 +605,63 @@ export class QuerySubscriptionManager {
     const hash = hashFrom(compiled, expand, user, tenant);
     const socketGeneration = this.socketGenerations.get(socketId) ?? 0;
 
-    // Per-socket cap enforced BEFORE the cache lookup so a socket
-    // can't unlock new subscriptions by re-requesting an already-
-    // cached hash. The cap is on the socket's distinct-hash set
-    // size, not on the cached query's total subscribers — sharing a
-    // query across many sockets is fine and intentional.
-    let socketHashes = this.socketQueries.get(socketId);
-    const alreadySubscribed = socketHashes?.has(hash) ?? false;
-    if (
-      !alreadySubscribed &&
-      (socketHashes?.size ?? 0) >= this.maxSubscriptionsPerSocket
-    ) {
-      log.warn(
-        "subscriptions: socket hit the subscription cap, refusing new query",
-        { socket: socketId, cap: this.maxSubscriptionsPerSocket, model: modelType },
-      );
-      return { hash, items: [] };
-    }
-
-    const reserved = !alreadySubscribed;
-    if (reserved) {
-      if (!socketHashes) {
-        socketHashes = new Set();
-        this.socketQueries.set(socketId, socketHashes);
-      }
-      socketHashes.add(hash);
-    }
+    // One subscribe at a time per socket and list: one that overlapped
+    // another would skip the room the other had not joined yet, and the
+    // other failing would release this one's subscription with its own.
+    const key = turnKey(socketId, hash);
+    const ahead = this.subscribing.get(key);
+    let endTurn!: () => void;
+    const turn = new Promise<void>((resolve) => {
+      endTurn = resolve;
+    });
+    this.subscribing.set(key, turn);
+    // Pending from arrival, so the socket's generation is kept for a
+    // subscribe still waiting its turn.
     this.pendingSockets.set(
       socketId,
       (this.pendingSockets.get(socketId) ?? 0) + 1,
     );
 
+    let reserved = false;
     try {
+      if (ahead) {
+        const closesBefore = this.closes.get(key) ?? 0;
+        await ahead;
+        if (
+          (this.socketGenerations.get(socketId) ?? 0) !== socketGeneration ||
+          (this.closes.get(key) ?? 0) !== closesBefore
+        ) {
+          return unanswered(hash);
+        }
+      }
+
+      // Per-socket cap enforced BEFORE the cache lookup so a socket
+      // can't unlock new subscriptions by re-requesting an already-
+      // cached hash. The cap is on the socket's distinct-hash set
+      // size, not on the cached query's total subscribers — sharing a
+      // query across many sockets is fine and intentional.
+      let socketHashes = this.socketQueries.get(socketId);
+      const alreadySubscribed = socketHashes?.has(hash) ?? false;
+      if (
+        !alreadySubscribed &&
+        (socketHashes?.size ?? 0) >= this.maxSubscriptionsPerSocket
+      ) {
+        log.warn(
+          "subscriptions: socket hit the subscription cap, refusing new query",
+          { socket: socketId, cap: this.maxSubscriptionsPerSocket, model: modelType },
+        );
+        return unanswered(hash);
+      }
+
+      reserved = !alreadySubscribed;
+      if (reserved) {
+        if (!socketHashes) {
+          socketHashes = new Set();
+          this.socketQueries.set(socketId, socketHashes);
+        }
+        socketHashes.add(hash);
+      }
+
       let cached = this.queries.get(hash);
       let created = false;
       if (!cached) {
@@ -612,6 +674,7 @@ export class QuerySubscriptionManager {
             query,
             user,
             expand,
+            columns: opts.columns ?? null,
             emitOrder: !orderOptedOut,
             plan: listPlan(query, steps, compiled.sql, tenant, [
               ...(opts.reads ?? []),
@@ -632,7 +695,7 @@ export class QuerySubscriptionManager {
         !this.socketQueries.get(socketId)?.has(hash)
       ) {
         this._deleteCachedIfUnused(cached);
-        return { hash, items: [] };
+        return unanswered(hash);
       }
 
       cached.subscribers.add(socketId);
@@ -641,13 +704,26 @@ export class QuerySubscriptionManager {
       if (orderOptedOut) cached.emitOrder = false;
       await this._reconcileCreation(cached);
       if (extra.force && !created) await this._forceReeval(cached);
+      const { hasOffset, limit } = cached.plan;
+      let totalCount: number | undefined;
+      if (opts.count) {
+        // A fresh read under its limit with no offset holds every row that matches.
+        if (created && !hasOffset && limit !== null && cached.result.size < limit) {
+          totalCount = cached.result.size;
+        } else {
+          const countAdapter = this._queryAdapter(opts.count);
+          totalCount = await (countAdapter?.executeSubscriptionCount
+            ? countAdapter.executeSubscriptionCount(opts.count)
+            : opts.count.count());
+        }
+      }
       if (
         (this.socketGenerations.get(socketId) ?? 0) !== socketGeneration ||
         !this.socketQueries.get(socketId)?.has(hash)
       ) {
         cached.subscribers.delete(socketId);
         this._deleteCachedIfUnused(cached);
-        return { hash, items: [] };
+        return unanswered(hash);
       }
 
       // When the IO backend supports rooms, join the socket so the
@@ -658,11 +734,27 @@ export class QuerySubscriptionManager {
         this.joinRoom(socketId, this._roomFor(hash));
       }
 
-      return { hash, items: [...cached.result.values()] };
+      const answered = cached;
+      return {
+        hash,
+        items: [...cached.result.values()],
+        // The total stays as counted: the rows cannot tell whether the
+        // count is older or newer than they are.
+        answer: () => {
+          if (!answered.subscribers.has(socketId)) return { items: [] };
+          const items = [...answered.result.values()];
+          return totalCount === undefined ? { items } : { items, totalCount };
+        },
+      };
     } catch (err) {
-      if (reserved) this._releaseReservation(socketId, hash);
+      if (reserved) this._leave(socketId, hash);
       throw err;
     } finally {
+      endTurn();
+      if (this.subscribing.get(key) === turn) {
+        this.subscribing.delete(key);
+        this.closes.delete(key);
+      }
       const pending = (this.pendingSockets.get(socketId) ?? 1) - 1;
       if (pending > 0) this.pendingSockets.set(socketId, pending);
       else {
@@ -674,20 +766,18 @@ export class QuerySubscriptionManager {
     }
   }
 
-  private _releaseReservation(socketId: string, hash: string): void {
-    this.unsubscribe(socketId, hash);
-  }
-
   private async _createCached(opts: {
     hash: string;
     modelType: string;
     query: QueryChain<any>;
     user: SanitizerUser;
     expand: readonly ResolvedExpand[];
+    columns: ReadonlySet<string> | null;
     emitOrder: boolean;
     plan: ListPlan;
   }): Promise<CachedQuery> {
-    const { hash, modelType, query, user, expand, emitOrder, plan } = opts;
+    const { hash, modelType, query, user, expand, columns, emitOrder, plan } =
+      opts;
     const { tenant } = plan;
     const watchedTypes = new Set([
       modelType,
@@ -705,7 +795,7 @@ export class QuerySubscriptionManager {
       (table) => this.tableRevisions.get(table) ?? 0,
     );
     const refreshRevision = this.refreshRevision;
-    const rows = await this._execQuery(query, expand, user);
+    const rows = await this._execQuery(query, expand, user, columns);
     const result = new Map<string, Record<string, any>>();
     for (const row of rows) {
       const clean = dateSafeClone(row);
@@ -720,6 +810,7 @@ export class QuerySubscriptionManager {
       query,
       user,
       expand,
+      columns,
       result,
       subscribers: new Set(),
       emitOrder,
@@ -792,6 +883,15 @@ export class QuerySubscriptionManager {
   // ── Unsubscribe ────────────────────────────────────────────────────
 
   unsubscribe(socketId: string, hash: string): void {
+    const key = turnKey(socketId, hash);
+    // A subscribe to this list still waiting its turn sees it was closed.
+    if (this.subscribing.has(key)) {
+      this.closes.set(key, (this.closes.get(key) ?? 0) + 1);
+    }
+    this._leave(socketId, hash);
+  }
+
+  private _leave(socketId: string, hash: string): void {
     const hashes = this.socketQueries.get(socketId);
     hashes?.delete(hash);
     if (hashes?.size === 0) this.socketQueries.delete(socketId);
@@ -977,25 +1077,39 @@ export class QuerySubscriptionManager {
     }
   }
 
-  /** The changed row as stored, or null once gone; undefined when it cannot be read. */
+  /**
+   * The changed row as stored, or null once gone; undefined when it cannot
+   * be read. The rows that change in one tick are read in one query per
+   * model, however many changes and lists ask.
+   */
   private async _readRow(
     query: QueryChain<any>,
     modelType: string,
     id: string,
   ): Promise<Record<string, unknown> | null | undefined> {
     const adapter = this._queryAdapter(query);
-    if (!adapter?.readRowOnWrite) return undefined;
-    await this.reevalSemaphore.acquire();
+    const readRows = adapter?.readRowsOnWrite;
+    if (!adapter || !readRows) return undefined;
+    let loader = this.rowLoaders.get(adapter);
+    if (!loader) {
+      loader = new RefLoader(async (type, ids) => {
+        await this.reevalSemaphore.acquire();
+        try {
+          return await readRows.call(adapter, type, ids);
+        } finally {
+          this.reevalSemaphore.release();
+        }
+      });
+      this.rowLoaders.set(adapter, loader);
+    }
     try {
-      return await adapter.readRowOnWrite(modelType, id);
+      return (await loader.load(modelType, id)) as Record<string, unknown> | null;
     } catch (err) {
       log.warn("subscriptions: changed row read failed; re-checking every list", {
         model: modelType,
         error: err,
       });
       return undefined;
-    } finally {
-      this.reevalSemaphore.release();
     }
   }
 
@@ -1112,13 +1226,10 @@ export class QuerySubscriptionManager {
             await this._reeval(cached);
             didFullReeval = true;
           } else {
-            for (const change of root) {
-              if (change.op === "insert") continue;
-              if (await this._refreshRoot(cached, change.id)) {
-                didFullReeval = true;
-                break;
-              }
-            }
+            didFullReeval = await this._refreshRoots(
+              cached,
+              root.filter((change) => change.op !== "insert").map((change) => change.id),
+            );
           }
           if (!didFullReeval) {
             for (const pending of expand) {
@@ -1210,45 +1321,71 @@ export class QuerySubscriptionManager {
     c.expand.clear();
   }
 
-  /** Refresh one row through the original scoped query. Returns true on fallback. */
-  private async _refreshRoot(cached: CachedQuery, id: string): Promise<boolean> {
-    if (cached.subscribers.size === 0) return false;
+  /**
+   * Refresh the changed rows through the list's own scoped query, read
+   * together. Returns true when it re-ran the list instead: a held row no
+   * longer passes, or a row it does not hold now does.
+   */
+  private async _refreshRoots(
+    cached: CachedQuery,
+    ids: readonly string[],
+  ): Promise<boolean> {
+    if (cached.subscribers.size === 0 || ids.length === 0) return false;
+    if (ids.length > MAX_ROW_READ_IDS) {
+      await this._reeval(cached);
+      return true;
+    }
     const generation = cached.generation;
-    const model = await this._firstRow(
-      cached,
-      cached.query.clone().where("id", id),
+    const found = new Map(
+      (await this._scopedRows(cached, ids, ids.length)).map((model) => [
+        String(model.id ?? model.__data?.id),
+        model,
+      ]),
     );
     if (!this._isCurrent(cached, generation)) return false;
-
-    const previous = cached.result.get(id);
-    if (!model || !previous) {
-      if (model || previous) await this._reeval(cached);
-      return Boolean(model || previous);
+    if (ids.some((id) => found.has(id) !== cached.result.has(id))) {
+      await this._reeval(cached);
+      return true;
     }
 
-    const rows = [await projectForWire(model, cached.user)];
+    const rows = await Promise.all(
+      [...found.values()].map((model) =>
+        projectForWire(model, cached.user, cached.columns),
+      ),
+    );
     await this._hydrateRows(cached.query, rows, cached.expand, cached.user);
     if (!this._isCurrent(cached, generation)) return false;
-    const data = dateSafeClone(rows[0]!);
-    const patch = stripVolatilePatchOps(fastJsonPatch.compare(previous, data));
-    cached.result.set(id, data);
-    if (patch.length > 0) {
-      this._emit(cached, { ops: [{ op: "update", id, patch }] });
+    const ops: DiffOp[] = [];
+    for (const row of rows) {
+      const data = dateSafeClone(row);
+      const previous = cached.result.get(data.id);
+      cached.result.set(data.id, data);
+      const patch = stripVolatilePatchOps(fastJsonPatch.compare(previous ?? {}, data));
+      if (patch.length > 0) ops.push({ op: "update", id: data.id, patch });
     }
+    if (ops.length > 0) this._emit(cached, { ops });
     return false;
   }
 
   /**
-   * The first row of the list's own scoped query, narrowed to some ids, on
-   * any page: with its limit and offset dropped, it says whether a row passes
-   * the list's filter.
+   * The list's own scoped query narrowed to some ids, on any page: with its
+   * limit and offset dropped, it says which of them pass the list's filter.
    */
-  private async _firstRow(cached: CachedQuery, narrowed: QueryChain<any>) {
-    const query = narrowed.clearLimit().offset(0).limit(1);
+  private async _scopedRows(
+    cached: CachedQuery,
+    ids: readonly string[],
+    limit: number,
+  ): Promise<any[]> {
+    const query = cached.query
+      .clone()
+      .whereIn("id", [...ids])
+      .clearLimit()
+      .offset(0)
+      .limit(limit);
     const adapter = this._queryAdapter(cached.query);
     return adapter?.executeSubscriptionQuery
-      ? ((await adapter.executeSubscriptionQuery(query))[0] ?? null)
-      : await query.first();
+      ? adapter.executeSubscriptionQuery(query)
+      : query.find();
   }
 
   /**
@@ -1261,11 +1398,9 @@ export class QuerySubscriptionManager {
     inserts: Change[],
   ): Promise<boolean> {
     if (cached.subscribers.size === 0) return false;
-    if (inserts.length > MAX_INSERT_PROBE_IDS) return true;
+    if (inserts.length > MAX_ROW_READ_IDS) return true;
     const ids = inserts.map((change) => change.id);
-    return Boolean(
-      await this._firstRow(cached, cached.query.clone().whereIn("id", ids)),
-    );
+    return (await this._scopedRows(cached, ids, 1)).length > 0;
   }
 
   /** Rehydrate only cached parents that point at the changed target row. */
@@ -1319,6 +1454,7 @@ export class QuerySubscriptionManager {
       cached.query,
       cached.expand,
       cached.user,
+      cached.columns,
     );
     if (!this._isCurrent(cached, generation)) return;
     const newResult = new Map<string, Record<string, any>>();
@@ -1397,6 +1533,7 @@ export class QuerySubscriptionManager {
     query: QueryChain<any>,
     expand: readonly ResolvedExpand[],
     user: SanitizerUser,
+    columns: ReadonlySet<string> | null,
   ): Promise<Record<string, any>[]> {
     const cloned = query.clone();
     const adapter = this._queryAdapter(query);
@@ -1410,7 +1547,7 @@ export class QuerySubscriptionManager {
     // itself, so the fallback is effectively unreachable for real
     // model classes).
     const wireRows = await Promise.all(
-      models.map((model) => projectForWire(model, user)),
+      models.map((model) => projectForWire(model, user, columns)),
     );
 
     await this._hydrateRows(query, wireRows, expand, user);
@@ -1451,10 +1588,11 @@ export class QuerySubscriptionManager {
       scope?: ReadScope,
     ) => Promise<Map<string, any>>;
     executeSubscriptionQuery?: (query: QueryChain<any>) => Promise<any[]>;
-    readRowOnWrite?: (
+    executeSubscriptionCount?: (query: QueryChain<any>) => Promise<number>;
+    readRowsOnWrite?: (
       type: string,
-      id: string,
-    ) => Promise<Record<string, unknown> | null>;
+      ids: string[],
+    ) => Promise<Map<string, Record<string, unknown>>>;
   } | null {
     return (query as any).__adapter ?? null;
   }
@@ -1471,4 +1609,12 @@ export class QuerySubscriptionManager {
       sockets: this.socketQueries.size,
     };
   }
+}
+
+function turnKey(socketId: string, hash: string): string {
+  return `${socketId}\0${hash}`;
+}
+
+function unanswered(hash: string): SubscribeResult {
+  return { hash, items: [], answer: () => ({ items: [] }) };
 }

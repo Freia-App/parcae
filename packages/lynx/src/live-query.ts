@@ -35,6 +35,8 @@ export interface LiveSnapshot<T> {
 
 export interface QueryChain<T> {
   find(): Promise<T[]>;
+  /** A live query subscribes: a chain that does not ask reads once. */
+  withSubscribe?(subscribe: boolean): QueryChain<T>;
   // ModelConstructor's static side is type-erased at the chain
   // boundary; hydrate is cast back on at the single call site.
   __modelClass?: unknown;
@@ -305,7 +307,7 @@ export function createLiveQuery<T extends LiveRow>(
     fetching = true;
     const fetchGeneration = generation;
     const chain = bindChain(chainFactory());
-    chain
+    (chain.withSubscribe?.(true) ?? chain)
       .find()
       .then((result) => {
         if (fetchGeneration !== generation) return;

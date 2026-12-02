@@ -218,10 +218,15 @@ export class FrontendAdapter implements ModelAdapter {
       if (options.forceRefresh) requestData.__forceRefresh = true;
       // `__subscribe: false` tells the backend's LIST handler to skip
       // `QuerySubscriptionManager.subscribe` and omit `__queryHash`
-      // from the response. The frontend `useQuery` hook uses this to
-      // honour `{ subscribe: false }` — static queries that never
-      // need realtime push. Default (absent) means subscribed.
-      if (options.subscribe === false) requestData.__subscribe = false;
+      // from the response. A read subscribes only when its chain asks
+      // (`withSubscribe(true)`, as `useQuery` does for a live list): a
+      // one-off `find()` or `first()` attaches no listener, so a server
+      // subscription would be re-read on every matching change, for
+      // nobody, until the socket closed. A forced read still subscribes
+      // unless it says otherwise: it exists to re-run the list the live
+      // screens share and push the answer to them. The server still
+      // subscribes a request that sends nothing, as older clients do.
+      if (!(options.subscribe ?? options.forceRefresh)) requestData.__subscribe = false;
       const result = await this.transport.get(path, requestData);
       // Read the list envelope under the pluralized collection key
       // (matching the backend route). The `${type}s` key is kept as a
@@ -293,13 +298,9 @@ export class FrontendAdapter implements ModelAdapter {
     };
 
     /**
-     * Returns a sibling chain that, on `.find()`, sets the
-     * `__subscribe: false` request flag. The backend's LIST handler
-     * skips `QuerySubscriptionManager.subscribe` and omits the
-     * `__queryHash` from the response, so the frontend never attaches
-     * a `query:${hash}` socket listener. Used by `useQuery({
-     * subscribe: false })` and `prefetch(..., { subscribe: false })`
-     * for static queries.
+     * Returns a sibling chain whose `.find()` subscribes on the server
+     * (the response carries `__queryHash`) or not. `useQuery` and
+     * `prefetch` ask for a live list and not for `{ subscribe: false }`.
      */
     chain.withSubscribe = (subscribe: boolean): QueryChain<WithRefs<T>> => {
       return this._buildQuery(modelClass, steps, {
