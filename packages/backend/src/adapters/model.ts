@@ -69,6 +69,8 @@ export interface BackendServices {
   write: any; // Knex primary
   /** Ceiling on client limits in queryFromClient (see its doc). */
   maxClientQueryLimit?: number;
+  /** The column naming a row's tenant (`AppConfig.tenantColumn`). */
+  tenantColumn?: string;
 }
 
 /**
@@ -894,6 +896,20 @@ export class BackendAdapter implements ModelAdapter {
 
   query<T extends Model>(modelClass: ModelConstructor<T>): QueryChain<WithRefs<T>> {
     return this._buildQuery(modelClass, this.read(tableName(modelClass)));
+  }
+
+  /**
+   * @internal One stored row by id on the primary, unscoped and as the
+   * database holds it. The subscription manager reads a changed row once to
+   * rule out the lists whose own filters reject it; it never reaches a client.
+   */
+  async readRowOnWrite(
+    type: string,
+    id: string,
+  ): Promise<Record<string, unknown> | null> {
+    const modelClass = this._models.get(type);
+    if (!modelClass) throw new Error(`readRowOnWrite: unknown model "${type}"`);
+    return (await this.write(tableName(modelClass)).where("id", id).first()) ?? null;
   }
 
   /** @internal Execute a compiled subscription query on the primary. */
@@ -2851,10 +2867,22 @@ export class BackendAdapter implements ModelAdapter {
 
   /** Ensure every framework-managed table emits the sole realtime signal. */
   async ensureChangeTriggers(models: ModelConstructor[]): Promise<void> {
-    const changeTables = models
-      .filter((modelClass) => modelClass.managed !== false)
-      .map(tableName);
-    await ensureChangeTriggers({ knex: this.write, tables: changeTables });
+    const managed = models.filter((modelClass) => modelClass.managed !== false);
+    const column = this.services.tenantColumn;
+    await ensureChangeTriggers({
+      knex: this.write,
+      tables: managed.map(tableName),
+      ...(column
+        ? {
+            tenant: {
+              column,
+              tables: managed
+                .filter((modelClass) => column in (modelClass.__schema ?? {}))
+                .map(tableName),
+            },
+          }
+        : {}),
+    });
   }
 
   /** Verify out-of-band migrations installed every required trigger. */

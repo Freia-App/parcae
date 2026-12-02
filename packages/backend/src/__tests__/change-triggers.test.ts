@@ -36,6 +36,12 @@ describe("triggerFunctionSql", () => {
     expect(sql).toContain("IS DISTINCT FROM");
   });
 
+  it("keeps the marker the release before tenants checks at start", () => {
+    // An old task starting after a new release's schema step must still find
+    // this exact string in the function, or it refuses to start.
+    expect(triggerFunctionSql()).toContain("-- parcae_change_notify:v2");
+  });
+
   it("handles DELETE by reading OLD.id, INSERT/UPDATE by NEW.id", () => {
     const sql = triggerFunctionSql();
     expect(sql).toContain("IF TG_OP = 'DELETE' THEN");
@@ -64,6 +70,12 @@ describe("createTriggerSql", () => {
     expect(sql).toContain('CREATE OR REPLACE TRIGGER parcae_change_posts');
     expect(sql).toContain('AFTER INSERT OR UPDATE OR DELETE ON "posts"');
     expect(sql).toContain('FOR EACH ROW EXECUTE FUNCTION parcae_change_notify()');
+  });
+
+  it("passes a table's tenant column to the function", () => {
+    expect(createTriggerSql("tasks", "org")).toContain(
+      "FOR EACH ROW EXECUTE FUNCTION parcae_change_notify('org')",
+    );
   });
 
   it("quotes only the table name in DDL, not the sanitized trigger name", () => {
@@ -193,6 +205,59 @@ describePostgres("ensureChangeTriggers on Postgres", () => {
     ).toEqual([]);
     await expect(
       verifyChangeTriggers({ knex: pg.db, tables: ["posts"] }),
+    ).resolves.toBeUndefined();
+  });
+});
+
+describePostgres("tenant trigger arguments across a rolling release", () => {
+  let pg: PostgresTestDatabase;
+  afterEach(async () => {
+    await pg?.close();
+  });
+
+  const argumentsOf = async (db: PostgresTestDatabase["db"]) => {
+    const { rows } = await db.raw(
+      `SELECT t.tgnargs AS count, t.tgargs AS args
+         FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = current_schema() AND t.tgname = 'parcae_change_tasks'`,
+    );
+    return rows.map((row: { count: number; args: Buffer }) =>
+      row.args.toString("utf8").split("\0").slice(0, row.count),
+    );
+  };
+
+  it("a trigger from before tenants still starts the app, the next schema run names the column once, and a run without the setting keeps it", async () => {
+    pg = await createPostgresTestDatabase();
+    await pg.db.schema.createTable("tasks", (t) => {
+      t.string("id").primary();
+      t.string("org");
+    });
+    const tenant = { column: "org", tables: ["tasks"] };
+    // As the release before tenants left it: the trigger names no column.
+    await ensureChangeTriggers({ knex: pg.db, tables: ["tasks"] });
+    expect(await argumentsOf(pg.db)).toEqual([[]]);
+    await expect(
+      verifyChangeTriggers({ knex: pg.db, tables: ["tasks"] }),
+    ).resolves.toBeUndefined();
+
+    const created: string[] = [];
+    const record = (query: { sql: string }) => {
+      if (query.sql.includes("CREATE OR REPLACE TRIGGER")) created.push(query.sql);
+    };
+    pg.db.on("query", record);
+    try {
+      await ensureChangeTriggers({ knex: pg.db, tables: ["tasks"], tenant });
+      await ensureChangeTriggers({ knex: pg.db, tables: ["tasks"], tenant });
+      // A script built without the tenant setting.
+      await ensureChangeTriggers({ knex: pg.db, tables: ["tasks"] });
+    } finally {
+      pg.db.off("query", record);
+    }
+    expect(created).toHaveLength(1);
+    expect(await argumentsOf(pg.db)).toEqual([["org"]]);
+    await expect(
+      verifyChangeTriggers({ knex: pg.db, tables: ["tasks"] }),
     ).resolves.toBeUndefined();
   });
 });

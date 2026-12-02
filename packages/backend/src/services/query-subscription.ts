@@ -50,11 +50,13 @@ import type {
   ModelConstructor,
   QueryChain,
   ScopeContext,
+  ScopeResult,
 } from "@parcae/model";
 import {
   extractExpandFields,
   SESSION_BOUNDARY_ERRORS,
   stripExpandSteps,
+  tenantPinOf,
 } from "@parcae/model";
 import type { BackendAdapter } from "../adapters/model";
 import { ClientError } from "../helpers";
@@ -104,6 +106,8 @@ export interface PreparedClientQuery {
    * of validating independently.
    */
   denied: ReadonlySet<string>;
+  /** The tenant the read scope pinned the query to (`pinTenant`), else null. */
+  tenant: string | null;
 }
 
 /**
@@ -176,7 +180,14 @@ export function prepareClientQuery(
     ctx,
   );
 
-  return { query, countQuery, expandResolved, steps, denied };
+  return {
+    query,
+    countQuery,
+    expandResolved,
+    steps,
+    denied,
+    tenant: tenantPinOf(scopeResult as ScopeResult),
+  };
 }
 
 // ─── runQuerySubscription ────────────────────────────────────────────────────
@@ -228,7 +239,7 @@ export async function runQuerySubscription(
     );
   }
 
-  const { query, countQuery, expandResolved, steps } = prep;
+  const { query, countQuery, expandResolved, steps, tenant } = prep;
 
   // Synchronous up to `subscribe` reading the socket's generation, so a
   // boundary after this check is still caught by the manager's own fence.
@@ -237,7 +248,7 @@ export async function runQuerySubscription(
   }
   const [sub, totalCount] = await Promise.all([
     adapter.subscriptions.subscribe(
-      { socketId, query, expand: expandResolved, steps, user },
+      { socketId, query, expand: expandResolved, steps, user, tenant },
       { force },
     ),
     adapter.executeSubscriptionCount(countQuery),

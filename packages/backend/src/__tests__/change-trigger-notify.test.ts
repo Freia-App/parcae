@@ -112,3 +112,65 @@ describePostgres("change triggers — raw write to listener", () => {
     expect(sawRollbackRow).toBe(false);
   });
 });
+
+describePostgres("change triggers — the tenant a row belongs to", () => {
+  const suffix = Math.random().toString(36).slice(2, 8);
+  const TENANTED = `tenant_probe_${suffix}`;
+  const PLAIN = `plain_probe_${suffix}`;
+  let pg: PostgresTestDatabase;
+  let bus: ChangeBus;
+
+  beforeAll(async () => {
+    pg = await createPostgresTestDatabase();
+    await pg.db.schema.createTable(TENANTED, (t) => {
+      t.string("id").primary();
+      t.string("org");
+      t.string("title");
+    });
+    await pg.db.schema.createTable(PLAIN, (t) => {
+      t.string("id").primary();
+      t.string("title");
+    });
+    await ensureChangeTriggers({
+      knex: pg.db,
+      tables: [TENANTED, PLAIN],
+      tenant: { column: "org", tables: [TENANTED] },
+    });
+    bus = new ChangeBus({
+      url: process.env.PARCAE_TEST_DATABASE_URL as string,
+    });
+    await bus.start();
+  });
+
+  afterAll(async () => {
+    await bus?.stop();
+    await pg?.close();
+  });
+
+  itPostgres("names the tenant before and after each write, and none on a table without the column", async () => {
+    const seen: Array<[string, string[] | undefined]> = [];
+    const unsubscribe = bus.on((c) => {
+      if (c.table === TENANTED || c.table === PLAIN) {
+        seen.push([`${c.table === PLAIN ? "plain " : ""}${c.op}`, c.tenants]);
+      }
+    });
+    await pg.db(TENANTED).insert({ id: "t1", org: "a", title: "first" });
+    await pg.db(TENANTED).where({ id: "t1" }).update({ org: "b" });
+    await pg.db(TENANTED).where({ id: "t1" }).update({ title: "second" });
+    await pg.db(TENANTED).where({ id: "t1" }).delete();
+    await pg.db(PLAIN).insert({ id: "p1", title: "untenanted" });
+    const last = waitForChange(bus, (c) => c.table === PLAIN && c.op === "update");
+    await pg.db(PLAIN).where({ id: "p1" }).update({ title: "still" });
+    await last;
+    unsubscribe();
+
+    expect(seen).toEqual([
+      ["insert", ["a"]],
+      ["update", ["b", "a"]],
+      ["update", ["b"]],
+      ["delete", ["b"]],
+      ["plain insert", undefined],
+      ["plain update", undefined],
+    ]);
+  });
+});

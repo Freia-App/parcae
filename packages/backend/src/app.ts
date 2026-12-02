@@ -210,6 +210,13 @@ export interface AppConfig {
    */
   maxClientQueryLimit?: number;
   /**
+   * The column that names a row's tenant (a clinic, a workspace). A table
+   * with it says in each change which tenant the row belonged to, and a list
+   * whose read scope was pinned with `pinTenant` is re-checked only for
+   * changes to its tenant's rows. Unset, every change reaches every list.
+   */
+  tenantColumn?: string;
+  /**
    * Runtime CORS check, for origins that cannot sit in the static
    * `TRUSTED_ORIGINS` list because they are added after boot (e.g. a
    * customer's own domain). Consulted only when the static list does not
@@ -1026,6 +1033,7 @@ export function createApp(config: AppConfig): ParcaeApp {
         read: readDb,
         write: writeDb,
         maxClientQueryLimit: config.maxClientQueryLimit,
+        ...(config.tenantColumn ? { tenantColumn: config.tenantColumn } : {}),
       });
       adapter.registerModels(models);
       Model.use(adapter);
