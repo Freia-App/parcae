@@ -2604,6 +2604,56 @@ describe("QuerySubscriptionManager — a change reaches only the lists it can ch
     expect(opsTo("s1")).toEqual([{ op: "remove", id: "m1" }]);
   });
 
+  it("a list opening while another tenant's row changes reads once, and twice for its own tenant's", async () => {
+    const opening = (title: (n: number) => string) => {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let finds = 0;
+      const query: any = {
+        __modelType: "task",
+        exec: () => ({ toSQL: () => ({ sql: `opening ${Math.random()}`, bindings: [] }) }),
+        clone: () => query,
+        find: async () => {
+          const n = ++finds;
+          const result = row("t1", { title: title(n) });
+          if (n === 1) await gate;
+          return [{ sanitize: () => result }];
+        },
+      };
+      return { query, release: () => release(), finds: () => finds };
+    };
+
+    const quiet = opening(() => "steady");
+    const subscribing = manager.subscribe({ socketId: "b1", query: quiet.query, tenant: "b" });
+    await Promise.resolve();
+    manager.onModelChange("task", {
+      table: "tasks",
+      op: "update",
+      id: "t9",
+      changedFields: ["title"],
+      tenants: ["a"],
+    });
+    quiet.release();
+    await expect(subscribing).resolves.toMatchObject({ items: [row("t1", { title: "steady" })] });
+    expect(quiet.finds()).toBe(1);
+
+    const busy = opening((n) => (n === 1 ? "before" : "after"));
+    const subscribingBusy = manager.subscribe({ socketId: "b2", query: busy.query, tenant: "b" });
+    await Promise.resolve();
+    manager.onModelChange("task", {
+      table: "tasks",
+      op: "update",
+      id: "t1",
+      changedFields: ["title"],
+      tenants: ["b"],
+    });
+    busy.release();
+    await expect(subscribingBusy).resolves.toMatchObject({ items: [row("t1", { title: "after" })] });
+    expect(busy.finds()).toBe(2);
+  });
+
   it("a row the read cannot reach is checked by every list's own scoped read", async () => {
     const lists = ["p1", "p2"].map((patient) =>
       createTrackedQuerySource("task", [], {

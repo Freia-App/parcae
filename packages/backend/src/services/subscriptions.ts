@@ -564,6 +564,8 @@ export class QuerySubscriptionManager {
   /** Cached query hashes by model, then by the tenant they are pinned to (null: any). */
   private typeIndex = new Map<string, Map<string | null, Set<string>>>();
   private changeRevisions = new Map<string, number>();
+  /** Changes by model and the tenant they named ("" key: a change that named none). */
+  private tenantRevisions = new Map<string, Map<string, number>>();
   private refreshRevision = 0;
   /**
    * Secondary index from expanded-target-type → cached query hashes.
@@ -764,11 +766,13 @@ export class QuerySubscriptionManager {
       modelType,
       ...expand.map((entry) => entry.targetType),
     ]);
+    // A list opening while another tenant's row changes need not read twice.
+    const revisionOf = (type: string) =>
+      type === modelType && tenant !== null
+        ? this._tenantRevision(type, tenant)
+        : (this.changeRevisions.get(type) ?? 0);
     const revisions = new Map(
-      [...watchedTypes].map((type) => [
-        type,
-        this.changeRevisions.get(type) ?? 0,
-      ]),
+      [...watchedTypes].map((type) => [type, revisionOf(type)]),
     );
     const refreshRevision = this.refreshRevision;
     const rows = await this._execQuery(query, expand, user);
@@ -830,10 +834,7 @@ export class QuerySubscriptionManager {
     }
     cached.needsCreationReconcile =
       refreshRevision !== this.refreshRevision ||
-      [...revisions].some(
-        ([type, revision]) =>
-          (this.changeRevisions.get(type) ?? 0) !== revision,
-      );
+      [...revisions].some(([type, revision]) => revisionOf(type) !== revision);
     return cached;
   }
 
@@ -938,6 +939,14 @@ export class QuerySubscriptionManager {
       modelType,
       (this.changeRevisions.get(modelType) ?? 0) + 1,
     );
+    let byTenant = this.tenantRevisions.get(modelType);
+    if (!byTenant) {
+      byTenant = new Map();
+      this.tenantRevisions.set(modelType, byTenant);
+    }
+    for (const tenant of change?.tenants ?? [""]) {
+      byTenant.set(tenant, (byTenant.get(tenant) ?? 0) + 1);
+    }
     const absent: CachedQuery[] = [];
     for (const hash of this._routedHashes(modelType, change)) {
       const cached = this.queries.get(hash);
@@ -978,6 +987,12 @@ export class QuerySubscriptionManager {
     for (const cached of this.queries.values()) {
       this._scheduleFullReeval(cached);
     }
+  }
+
+  /** Changes that could reach a list of `modelType` pinned to `tenant`. */
+  private _tenantRevision(modelType: string, tenant: string): number {
+    const byTenant = this.tenantRevisions.get(modelType);
+    return (byTenant?.get("") ?? 0) + (byTenant?.get(tenant) ?? 0);
   }
 
   /**
