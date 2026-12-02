@@ -2547,14 +2547,25 @@ describe("QuerySubscriptionManager — a change reaches only the lists it can ch
 
   it("a list's steps rule out only what Postgres would compare the same way", async () => {
     const stored = storedRows({
-      r1: { id: "r1", patient: null, value: "positive", pageFrom: "1.0" },
+      r1: {
+        id: "r1",
+        patient: null,
+        value: "positive",
+        pageFrom: "1.0",
+        deletedAt: new Date(0),
+      },
     });
     const schema = {
       patient: { kind: "ref", target: {} },
       value: "json",
       pageFrom: "number",
+      deletedAt: "datetime",
     };
     const lists = {
+      // Every table's id, which the model's schema leaves out.
+      byId: [{ method: "where", args: ["id", "r9"] }],
+      someIds: [{ method: "whereIn", args: ["id", ["r8", "r9"]] }],
+      notDeleted: [{ method: "where", args: [{ deletedAt: null }] }],
       // A stored NULL equals no patient.
       patient: [{ method: "where", args: ["patient", "p1"] }],
       // A json string is compared as json text by Postgres.
@@ -2595,7 +2606,15 @@ describe("QuerySubscriptionManager — a change reaches only the lists it can ch
       Object.fromEntries(
         Object.entries(sources).map(([name, source]) => [name, source.calls.find]),
       ),
-    ).toEqual({ patient: 1, json: 2, numeric: 2, numericText: 2 });
+    ).toEqual({
+      byId: 1,
+      someIds: 1,
+      notDeleted: 1,
+      patient: 1,
+      json: 2,
+      numeric: 2,
+      numericText: 2,
+    });
   });
 
   it("a list with an orWhere is never ruled out in memory", async () => {

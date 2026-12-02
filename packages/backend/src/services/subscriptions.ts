@@ -360,13 +360,23 @@ function dependencyPlan(
  * compare by Postgres's own rules, so those steps, and the scope, are left
  * to the scoped read. The test only ever rules a query out.
  */
+// Every table's own columns, which a model's schema leaves out.
+const BUILTIN_COLUMNS: SchemaDefinition = {
+  id: "string",
+  createdAt: "datetime",
+  updatedAt: "datetime",
+};
+
 function filterOf(
   steps: readonly QueryStep[] | undefined,
   schema: SchemaDefinition | undefined,
 ): (row: Record<string, unknown>) => boolean {
   const tests: Array<(row: Record<string, unknown>) => boolean> = [];
-  const typeOf = (name: unknown) =>
-    typeof name === "string" ? schema?.[name] : undefined;
+  const typeOf = (name: unknown) => {
+    if (typeof name !== "string" || !schema) return undefined;
+    if (Object.hasOwn(schema, name)) return schema[name];
+    return Object.hasOwn(BUILTIN_COLUMNS, name) ? BUILTIN_COLUMNS[name] : undefined;
+  };
   const kindOf = (name: unknown): "string" | "number" | null => {
     const type = typeOf(name);
     if (type === "string" || type === "text") return "string";
@@ -377,12 +387,15 @@ function filterOf(
   // A stored NULL equals nothing; a stored value of another type is left to SQL.
   const differs = (stored: unknown, value: string | number) =>
     stored === null || (typeof stored === typeof value && stored !== value);
-  const equals = (name: unknown, value: unknown) => {
-    const kind = kindOf(name);
-    if (kind === null || typeof name !== "string") return;
-    if (value === null) {
+  const isNull = (name: unknown) => {
+    if (typeof name === "string" && typeOf(name) !== undefined) {
       tests.push((row) => row[name] === undefined || row[name] === null);
-    } else if (typeof value === kind) {
+    }
+  };
+  const equals = (name: unknown, value: unknown) => {
+    if (value === null) return isNull(name);
+    const kind = kindOf(name);
+    if (kind !== null && typeof name === "string" && typeof value === kind) {
       tests.push((row) => !differs(row[name], value as string | number));
     }
   };
@@ -413,9 +426,7 @@ function filterOf(
         break;
       }
       case "whereNull":
-        if (typeOf(name) !== undefined && typeof name === "string") {
-          tests.push((row) => row[name] === undefined || row[name] === null);
-        }
+        isNull(name);
         break;
       case "whereNotNull":
         // A json column reads a stored JSON null back as null.
