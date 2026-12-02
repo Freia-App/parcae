@@ -2502,6 +2502,36 @@ describe("QuerySubscriptionManager — a change reaches only the lists it can ch
     expect(opsTo("s1")).toEqual([{ op: "remove", id: "t1" }]);
   });
 
+  it("a later page re-runs when a row it never held changes, since that row may have left an earlier page", async () => {
+    const stored = storedRows({ t5: { id: "t5", status: "done" } });
+    const page2 = createTrackedQuerySource("task", [row("t30", { status: "open" })], {
+      adapter: stored.adapter,
+      sql: "open, page 2",
+    });
+    await manager.subscribe({
+      socketId: "s1",
+      query: page2.query,
+      tenant: "a",
+      steps: [
+        { method: "where", args: ["status", "open"] },
+        { method: "orderBy", args: ["createdAt", "desc"] },
+        { method: "offset", args: [25] },
+      ],
+    });
+    page2.setResults([row("t31", { status: "open" })]);
+
+    manager.onModelChange("task", {
+      table: "tasks",
+      op: "update",
+      id: "t5",
+      changedFields: ["status"],
+    });
+    await tick();
+
+    expect(stored.asked).toEqual([]);
+    expect(page2.calls.find).toBe(2);
+  });
+
   it("a list with an orWhere is never ruled out in memory", async () => {
     const stored = storedRows({ t2: { id: "t2", status: "waiting" } });
     const list = createTrackedQuerySource("task", [], {
