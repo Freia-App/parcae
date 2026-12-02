@@ -26,7 +26,7 @@ async function until(check: () => boolean): Promise<void> {
 }
 
 /** A list of one model's rows; `heldCount` holds every count after the first. */
-function list(modelType: string, rows: { current: Row[] }) {
+function list(modelType: string, rows: { current: Row[] }, limit?: number) {
   const wrap = (row: Row) => ({ __data: row, sanitize: () => ({ ...row }) });
   const counts = { calls: 0, held: null as Promise<void> | null };
   const adapter = {
@@ -43,7 +43,11 @@ function list(modelType: string, rows: { current: Row[] }) {
       __modelType: modelType,
       __modelClass: { type: modelType, __schema: { title: "string" } },
       exec: () => ({
-        toSQL: () => ({ sql: `select * from "${modelType}s"`, bindings: [] }),
+        _single: { limit },
+        toSQL: () => ({
+          sql: `select * from "${modelType}s"${limit ? ` limit ${limit}` : ""}`,
+          bindings: [],
+        }),
       }),
       clone: () => chain(ids),
       where: (field: string, value: unknown) =>
@@ -225,5 +229,75 @@ describe("a list's answer to a screen", () => {
     const [things] = (await resync.answer)();
     expect(things!.items).toHaveLength(2);
     expect(things!.totalCount).toBe(2);
+  });
+
+  it("a total counted with a row the list had not read yet counts it once", async () => {
+    const rows = { current: [{ id: "r1", title: "a" }] };
+    const things = list("thing", rows);
+    const frames: Array<{ socketId: string; data: any }> = [];
+    const manager = new QuerySubscriptionManager(
+      (socketId, _event, data) => frames.push({ socketId, data }),
+      { debounceMs: 0, maxWaitMs: 0 },
+    );
+    const adapter = { ...things.adapter, subscriptions: manager } as any;
+    const load = (socketId: string) =>
+      runQuerySubscription({
+        prep: prep(things.query) as any,
+        socketId,
+        user: null,
+        adapter,
+        isSessionCurrent: () => true,
+      });
+    await load("other");
+    // Committed before the count; its notice reaches the list after it.
+    rows.current = [...rows.current, { id: "r2", title: "b" }];
+    const loaded = await load("screen");
+    manager.onModelChange("thing", {
+      table: "things",
+      op: "insert",
+      id: "r2",
+      changedFields: null,
+    });
+    await until(() => frames.some((frame) => frame.socketId === "screen"));
+
+    expect(loaded.answer()).toMatchObject({ totalCount: 2 });
+  });
+
+  it("a list that is whole when it answers is its own total", async () => {
+    const rows = {
+      current: [
+        { id: "r1", title: "a" },
+        { id: "r2", title: "b" },
+        { id: "r3", title: "c" },
+      ],
+    };
+    // Three of four rows read under a limit of three.
+    const things = list("thing", rows, 3);
+    things.adapter.executeSubscriptionCount.mockImplementation(async () => 4);
+    const frames: Array<{ socketId: string; data: any }> = [];
+    const manager = new QuerySubscriptionManager(
+      (socketId, _event, data) => frames.push({ socketId, data }),
+      { debounceMs: 0, maxWaitMs: 0 },
+    );
+    const adapter = { ...things.adapter, subscriptions: manager } as any;
+    const loaded = await runQuerySubscription({
+      prep: prep(things.query) as any,
+      socketId: "screen",
+      user: null,
+      adapter,
+      isSessionCurrent: () => true,
+    });
+    // Two rows go; what is left fits under the limit.
+    rows.current = [{ id: "r1", title: "a" }];
+    things.adapter.executeSubscriptionCount.mockImplementation(async () => 1);
+    manager.onModelChange("thing", {
+      table: "things",
+      op: "delete",
+      id: "r3",
+      changedFields: null,
+    });
+    await until(() => frames.some((frame) => frame.socketId === "screen"));
+
+    expect(loaded.answer()).toMatchObject({ items: [{ id: "r1" }], totalCount: 1 });
   });
 });

@@ -715,13 +715,12 @@ export class QuerySubscriptionManager {
         this.joinRoom(socketId, this._roomFor(hash));
       }
 
-      const counted = cached;
-      const sizeAtCount = cached.result.size;
+      const answered = cached;
       return {
         hash,
         items: [...cached.result.values()],
         totalCount,
-        answer: () => this._answer(socketId, counted, totalCount, sizeAtCount),
+        answer: () => this._answer(socketId, answered, totalCount),
       };
     } catch (err) {
       if (reserved) this._releaseReservation(socketId, hash);
@@ -741,21 +740,22 @@ export class QuerySubscriptionManager {
 
   /**
    * The rows `socketId` holds in `cached` as of now, none unless it
-   * subscribes; the total counted for them moves by the rows the list has
-   * gained or lost since.
+   * subscribes. A list whole as it answers is its own total; any other
+   * keeps the one counted, since no count is in step with the rows read.
    */
   private _answer(
     socketId: string,
     cached: CachedQuery,
     counted: number | undefined,
-    sizeAtCount: number,
   ): ListAnswer {
     if (!cached.subscribers.has(socketId)) return { items: [] };
     const items = [...cached.result.values()];
     if (counted === undefined) return { items };
     return {
       items,
-      totalCount: Math.max(items.length, counted + items.length - sizeAtCount),
+      totalCount: this._isWhole(cached)
+        ? items.length
+        : Math.max(items.length, counted),
     };
   }
 
