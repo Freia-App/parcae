@@ -263,41 +263,33 @@ describe("a list's answer to a screen", () => {
     expect(loaded.answer()).toMatchObject({ totalCount: 2 });
   });
 
-  it("a list that is whole when it answers is its own total", async () => {
+  it("a held list not yet re-read keeps the total counted for it", async () => {
     const rows = {
       current: [
         { id: "r1", title: "a" },
         { id: "r2", title: "b" },
-        { id: "r3", title: "c" },
       ],
     };
-    // Three of four rows read under a limit of three.
-    const things = list("thing", rows, 3);
-    things.adapter.executeSubscriptionCount.mockImplementation(async () => 4);
-    const frames: Array<{ socketId: string; data: any }> = [];
-    const manager = new QuerySubscriptionManager(
-      (socketId, _event, data) => frames.push({ socketId, data }),
-      { debounceMs: 0, maxWaitMs: 0 },
-    );
+    const things = list("thing", rows, 25);
+    const manager = new QuerySubscriptionManager(() => {}, {
+      debounceMs: 0,
+      maxWaitMs: 0,
+    });
     const adapter = { ...things.adapter, subscriptions: manager } as any;
-    const loaded = await runQuerySubscription({
-      prep: prep(things.query) as any,
-      socketId: "screen",
-      user: null,
-      adapter,
-      isSessionCurrent: () => true,
-    });
-    // Two rows go; what is left fits under the limit.
-    rows.current = [{ id: "r1", title: "a" }];
-    things.adapter.executeSubscriptionCount.mockImplementation(async () => 1);
-    manager.onModelChange("thing", {
-      table: "things",
-      op: "delete",
-      id: "r3",
-      changedFields: null,
-    });
-    await until(() => frames.some((frame) => frame.socketId === "screen"));
+    const load = (socketId: string) =>
+      runQuerySubscription({
+        prep: prep(things.query) as any,
+        socketId,
+        user: null,
+        adapter,
+        isSessionCurrent: () => true,
+      });
+    await load("other");
+    // Committed, its notice not here yet: the held list still has two rows.
+    rows.current = [...rows.current, { id: "r3", title: "c" }, { id: "r4", title: "d" }];
 
-    expect(loaded.answer()).toMatchObject({ items: [{ id: "r1" }], totalCount: 1 });
+    const loaded = await load("screen");
+
+    expect(loaded.answer()).toMatchObject({ totalCount: 4 });
   });
 });

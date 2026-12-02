@@ -175,8 +175,7 @@ interface SubscriptionOptions {
   columns?: ReadonlySet<string> | null;
   /**
    * The list's count, without limit or offset. Given, the answer carries
-   * the total, counted before its rows are read so a frame sent meanwhile
-   * is in them; a fresh first read under its limit with no offset is whole
+   * the total; a fresh first read under its limit with no offset is whole
    * and needs no count.
    */
   count?: QueryChain<any>;
@@ -194,7 +193,10 @@ export interface SubscribeResult extends ListAnswer {
    * The list's rows and total as of the call. Call it as the reply goes
    * out: a frame the socket was sent before is in them, and every later
    * one reaches the socket after the reply. `items` were read earlier and
-   * would put an older copy back over such a frame.
+   * would put an older copy back over such a frame. A client applies the
+   * reply before a later frame only when each message is its own task, as
+   * a browser's or React Native's WebSocket delivers it; long polling
+   * delivers a batch in one.
    */
   answer(): ListAnswer;
 }
@@ -752,8 +754,9 @@ export class QuerySubscriptionManager {
 
   /**
    * The rows `socketId` holds in `cached` as of now, none unless it
-   * subscribes. A list whole as it answers is its own total; any other
-   * keeps the one counted, since no count is in step with the rows read.
+   * subscribes, and the total counted for them, at least as many as it
+   * sends: neither the rows nor a later frame tells how far the count and
+   * the rows are apart.
    */
   private _answer(
     socketId: string,
@@ -765,9 +768,7 @@ export class QuerySubscriptionManager {
     if (counted === undefined) return { items };
     return {
       items,
-      totalCount: this._isWhole(cached)
-        ? items.length
-        : Math.max(items.length, counted),
+      totalCount: Math.max(items.length, counted),
     };
   }
 
