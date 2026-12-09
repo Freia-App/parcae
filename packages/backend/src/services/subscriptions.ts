@@ -121,6 +121,8 @@ interface CachedQuery {
     debounceTimer: ReturnType<typeof setTimeout> | null;
     /** Max-wait ceiling — armed on first incoming change, never reset. */
     maxWaitTimer: ReturnType<typeof setTimeout> | null;
+    retryTimer: ReturnType<typeof setTimeout> | null;
+    retryCount: number;
     /**
      * The re-eval currently in flight, `null` when idle. Follow-up
      * changes set `needsFollowup`; the force path awaits it so a
@@ -500,6 +502,8 @@ const DEFAULT_MAX_SUBSCRIPTIONS_PER_SOCKET = 500;
 const DEFAULT_DEBOUNCE_MS = 25;
 const DEFAULT_MAX_WAIT_MS = 100;
 const DEFAULT_REEVAL_CONCURRENCY = 8;
+const RETRY_LIMIT = 3;
+const RETRY_BASE_MS = 2_000;
 // Bindings in one scoped row read (an insert probe, a row refresh); a bigger
 // burst re-runs the list instead.
 const MAX_ROW_READ_IDS = 1_000;
@@ -820,6 +824,8 @@ export class QuerySubscriptionManager {
       coalesce: {
         debounceTimer: null,
         maxWaitTimer: null,
+        retryTimer: null,
+        retryCount: 0,
         inFlight: null,
         needsFollowup: false,
         lastRunAt: 0,
@@ -1211,6 +1217,7 @@ export class QuerySubscriptionManager {
     c.expand.clear();
     c.needsFollowup = false;
     const run = (async () => {
+      let failed = false;
       // Bound the parallel DB hits across the whole manager. Without
       // the semaphore, N distinct cached queries all hitting `onModelChange`
       // in the same tick launch N concurrent SELECTs and either queue
@@ -1250,12 +1257,14 @@ export class QuerySubscriptionManager {
           try {
             await this._reeval(cached);
           } catch (fallbackError) {
+            failed = true;
             log.error("subscriptions: fallback re-eval failed", {
               hash: cached.hash,
               error: fallbackError,
             });
           }
         } else {
+          failed = true;
           log.error("subscriptions: re-eval failed", {
             hash: cached.hash,
             error: err,
@@ -1265,6 +1274,8 @@ export class QuerySubscriptionManager {
         this.reevalSemaphore.release();
         c.inFlight = null;
       }
+      if (failed) this._armRetry(cached);
+      else this._clearRetry(c);
       if (
         c.needsFollowup ||
         c.full ||
@@ -1277,6 +1288,31 @@ export class QuerySubscriptionManager {
     })();
     c.inFlight = run;
     return run;
+  }
+
+  private _armRetry(cached: CachedQuery): void {
+    const c = cached.coalesce;
+    if (c.retryTimer) {
+      clearTimeout(c.retryTimer);
+      c.retryTimer = null;
+    }
+    if (c.retryCount >= RETRY_LIMIT) return;
+    const delay = RETRY_BASE_MS * 2 ** c.retryCount;
+    c.retryCount++;
+    c.retryTimer = setTimeout(() => {
+      c.retryTimer = null;
+      if (this.queries.get(cached.hash) !== cached) return;
+      c.full = true;
+      this._schedule(cached);
+    }, delay);
+  }
+
+  private _clearRetry(c: CachedQuery["coalesce"]): void {
+    if (c.retryTimer) {
+      clearTimeout(c.retryTimer);
+      c.retryTimer = null;
+    }
+    c.retryCount = 0;
   }
 
   /**
@@ -1314,6 +1350,7 @@ export class QuerySubscriptionManager {
       clearTimeout(c.maxWaitTimer);
       c.maxWaitTimer = null;
     }
+    this._clearRetry(c);
     c.needsFollowup = false;
     c.lastRunAt = 0;
     c.full = false;
