@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import {
   QuerySubscriptionManager,
   parsePositiveInteger,
@@ -3197,6 +3197,145 @@ describe("QuerySubscriptionManager, reads in batches", () => {
     expect(emitted.map((entry) => entry.data.ops)).toEqual([
       [{ op: "update", id: "t1", patch: [{ op: "replace", path: "/status", value: "done" }] }],
     ]);
+  });
+});
+
+describe("QuerySubscriptionManager, a failed re-eval is retried", () => {
+  let emitted: Array<{ socketId: string; event: string; data: any }>;
+  let manager: QuerySubscriptionManager;
+  let rows: Record<string, any>[];
+  let reads: number;
+  let failing: boolean;
+
+  const build = () =>
+    makeMockQuery("project", () => {
+      reads++;
+      if (failing) throw new Error("read failed");
+      return rows;
+    });
+
+  const subscribe = async () => {
+    await manager.subscribe({ socketId: "s1", query: build() });
+    reads = 0;
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    emitted = [];
+    rows = [row("p1", { name: "A" })];
+    reads = 0;
+    failing = false;
+    manager = new QuerySubscriptionManager(
+      (socketId, event, data) => {
+        emitted.push({ socketId, event, data });
+      },
+      { debounceMs: 0, maxWaitMs: 0 },
+    );
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("re-reads after 2s and sends the corrected list with no new write", async () => {
+    await subscribe();
+    failing = true;
+    rows = [row("p1", { name: "B" })];
+    manager.onModelChange("project");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(emitted).toHaveLength(0);
+
+    failing = false;
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(emitted).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]!.data.ops[0].patch).toEqual([
+      { op: "replace", path: "/name", value: "B" },
+    ]);
+  });
+
+  it("retries at 2s, 4s and 8s and then stops", async () => {
+    await subscribe();
+    failing = true;
+    manager.onModelChange("project");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reads).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(reads).toBe(2);
+    await vi.advanceTimersByTimeAsync(3999);
+    expect(reads).toBe(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(reads).toBe(3);
+    await vi.advanceTimersByTimeAsync(7999);
+    expect(reads).toBe(3);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(reads).toBe(4);
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(reads).toBe(4);
+  });
+
+  it("starts the schedule over after a success", async () => {
+    await subscribe();
+    failing = true;
+    manager.onModelChange("project");
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(reads).toBe(2);
+
+    failing = false;
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(reads).toBe(3);
+
+    failing = true;
+    reads = 0;
+    manager.onModelChange("project");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reads).toBe(1);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(reads).toBe(2);
+  });
+
+  it("keeps one retry timer per list when a new write fails again", async () => {
+    await subscribe();
+    failing = true;
+    manager.onModelChange("project");
+    await vi.advanceTimersByTimeAsync(0);
+    manager.onModelChange("project");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reads).toBe(2);
+
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(reads).toBe(2);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(reads).toBe(3);
+  });
+
+  it("does not read a list that was torn down before its retry", async () => {
+    await subscribe();
+    failing = true;
+    manager.onModelChange("project");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reads).toBe(1);
+
+    manager.unsubscribeAll("s1");
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(reads).toBe(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("does not read a list that was replaced in the cache", async () => {
+    await subscribe();
+    failing = true;
+    manager.onModelChange("project");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reads).toBe(1);
+
+    const cache = (manager as any).queries as Map<string, unknown>;
+    const [hash] = [...cache.keys()];
+    cache.set(hash!, { ...(cache.get(hash!) as object) });
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(reads).toBe(1);
   });
 });
 
