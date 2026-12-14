@@ -422,7 +422,10 @@ function markRoute(pattern: string) {
  * lets two processes race past the SETNX boundary (shouldn't happen, but
  * belt-and-suspenders).
  */
-function startCron(entry: CronEntry, pubsub: PubSub): Cron {
+export function startCron(
+  entry: CronEntry,
+  pubsub: Pick<PubSub, "tryLock">,
+): Cron {
   const protectPrev = entry.options.overlap !== true;
   return new Cron(
     entry.pattern,
