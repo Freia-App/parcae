@@ -42,15 +42,13 @@ describe("startCron", () => {
     vi.stubGlobal("Date", WallClockDate);
     wallClock = TARGET - 20_000;
 
-    const runs: number[] = [];
+    const handler = vi.fn();
     const job = startCron(
       {
         name: "risk:recalculate-org",
         pattern: "0 2 * * *",
         options: { timezone: "Australia/Sydney" },
-        handler: () => {
-          runs.push(wallClock);
-        },
+        handler,
       },
       { tryLock: async () => true },
     );
@@ -58,9 +56,10 @@ describe("startCron", () => {
     wallClock = TARGET - 1;
     clockReachesTargetAfterOneRead = true;
     await vi.advanceTimersByTimeAsync(20_000);
+    expect(handler).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(60_000);
     job.stop();
 
-    expect(runs).toEqual([TARGET]);
+    expect(handler).toHaveBeenCalledTimes(1);
   });
 });
