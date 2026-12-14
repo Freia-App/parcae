@@ -39,7 +39,7 @@
     "body-parser": "^2.4.0",
     "bullmq": "^5.78.1",
     "compress-json": "^3.4.0",
-    "croner": "^10.0.1",
+    "croner": "^11.1.0",
     "deep-equal": "^2.2.3",
     "eventemitter3": "^5.0.4",
     "fast-json-patch": "^3.1.1",
