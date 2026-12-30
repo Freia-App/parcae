@@ -79,6 +79,8 @@ export interface ModelConstructor<T = any> {
    * ```
    */
   searchFields?: string[];
+  /** See `Model.clientDefaultLimit`. */
+  clientDefaultLimit?: number;
   /**
    * Field-level write protection. Listed columns are stripped from
    * client request bodies before being applied to the model in the

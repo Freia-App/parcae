@@ -130,6 +130,16 @@ describe("BackendAdapter.queryFromClient", () => {
 
   // ── Limit Sanitization ────────────────────────────────────────────
   //
+  it("gives a client that names no size the model's own default", () => {
+    const Medicine = createMockModel("medicine", { name: "string" });
+    Medicine.clientDefaultLimit = 500;
+    adapter.queryFromClient(Medicine, {}, []);
+    adapter.queryFromClient(Medicine, {}, [{ method: "limit", args: [10] }]);
+
+    const limits = calls.filter((c) => c.method === "limit");
+    expect(limits.map((c) => c.args[0])).toEqual([500, 10]);
+  });
+
   // Client `.limit(N)` is coerced to a positive integer, falls back to
   // DEFAULT_LIMIT (25) on parse failure, and clamps at the ceiling
   // (maxClientQueryLimit, default 10,000). The scope stays the

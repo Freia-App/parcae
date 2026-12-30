@@ -101,6 +101,7 @@ function reconnect() {
       ["thing", model("thing")],
       ["other", model("other")],
     ]),
+    unchosenRowCap: () => null,
     queryFromClient: (ModelClass: { type: string }) =>
       ModelClass.type === "thing" ? things.query : others.query,
     batchFindByType: vi.fn(async () => new Map()),

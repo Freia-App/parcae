@@ -63,6 +63,7 @@ import {
 } from "@parcae/model";
 import { BackendAdapter } from "../adapters/model";
 import { ClientError } from "../helpers";
+import { log } from "../log";
 import { deniedFields } from "./field-policy";
 import {
   hydrateExpansions,
@@ -116,6 +117,8 @@ export interface PreparedClientQuery {
   reads: readonly string[];
   /** The columns the read's `select` named, with `id`; null for every column. */
   columns: ReadonlySet<string> | null;
+  /** The row cap the client did not choose (`unchosenRowCap`), else null. */
+  rowCap: { model: string; rows: number; cap: "default" | "ceiling" } | null;
 }
 
 /**
@@ -202,6 +205,7 @@ export function prepareClientQuery(
   );
 
   const denied = deniedFields(ModelClass, ctx);
+  const rowCap = adapter.unchosenRowCap(ModelClass, steps);
   const query = adapter.queryFromClient(ModelClass, scopeResult, steps, ctx);
 
   // Count query, same filters with no limit/offset, so clients can
@@ -225,7 +229,26 @@ export function prepareClientQuery(
     tenant: tenantPinOf(scopeResult as ScopeResult),
     reads: tablesReadBy(scopeResult as ScopeResult),
     columns: selectedColumns(steps),
+    rowCap: rowCap && { model: ModelClass.type, ...rowCap },
   };
+}
+
+/** Share of the ceiling at which a list that asks for everything is reported. */
+const NEAR_CEILING = 0.8;
+
+/**
+ * Say when a list left rows out that its client did not know to ask for, or
+ * is close to it: the client is sent the full count, but a screen that reads
+ * only the rows shows a short list as if it were whole.
+ */
+function reportCutList(rowCap: PreparedClientQuery["rowCap"], total: number) {
+  if (!rowCap) return;
+  const { model, rows, cap } = rowCap;
+  if (total > rows) {
+    log.warn("list cut short", { model, total, sent: rows, cap });
+  } else if (cap === "ceiling" && total > rows * NEAR_CEILING) {
+    log.warn("list near its ceiling", { model, total, ceiling: rows });
+  }
 }
 
 // ─── runQuerySubscription ────────────────────────────────────────────────────
@@ -306,6 +329,7 @@ export async function runQuerySubscription(
     hash,
     answer: () => {
       const { items, totalCount } = answer();
+      reportCutList(prep.rowCap, totalCount ?? 0);
       return { items, totalCount: totalCount ?? 0 };
     },
   };
@@ -346,6 +370,7 @@ export async function runQueryStatic(
     query.find(),
     countQuery.count(),
   ]);
+  reportCutList(prep.rowCap, totalCount);
 
   // Sanitise to wire shape — mirrors routes.ts's `projectForWire`.
   // Models that ship a `sanitize(user)` method honour their declared

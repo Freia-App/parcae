@@ -700,6 +700,13 @@ export class Model extends EventEmitter {
   static indexes?: (string | string[])[];
   static searchFields?: string[];
   /**
+   * Rows a client's list of this model gets when it names no size (25 when
+   * unset). For a model whose lists are read whole, such as one owner's
+   * medicines: a client already installed that names no size gets them all
+   * without an update. Still clamped at the server's ceiling.
+   */
+  static clientDefaultLimit?: number;
+  /**
    * Realtime tuning for this model's open lists: `debounceMs` and
    * `maxWaitMs` coalesce a burst of writes into one re-run, and `reads`
    * names the tables `sanitize()` reads besides the row (a signed link

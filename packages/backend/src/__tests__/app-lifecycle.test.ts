@@ -720,6 +720,7 @@ describe("resyncQueries across a session boundary", () => {
     };
     const adapter = {
       modelsByType: new Map([["thing", Thing]]),
+      unchosenRowCap: () => null,
       queryFromClient: vi.fn(() => query),
       batchFindByType: vi.fn(async () => new Map()),
       executeSubscriptionCount: vi.fn(async () => 0),
@@ -789,6 +790,7 @@ describe("resyncQueries limits", () => {
     };
     const adapter = {
       modelsByType: new Map([["thing", Thing]]),
+      unchosenRowCap: () => null,
       queryFromClient: vi.fn(() => makeQuery()),
       batchFindByType: vi.fn(async () => new Map()),
       subscriptions: null,
