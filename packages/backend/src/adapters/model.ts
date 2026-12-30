@@ -965,9 +965,10 @@ export class BackendAdapter implements ModelAdapter {
    *  1. Scope is always applied first (non-negotiable).
    *  2. Only whitelisted methods are replayed.
    *  3. Column names are validated against the model schema.
-   *  4. A default limit is injected if the client omits one — clients
-   *     that want more call `.limit(N)` explicitly (or `.clearLimit()`
-   *     to jump straight to the ceiling).
+   *  4. A default limit is injected if the client omits one (25, or the
+   *     model's `clientDefaultLimit`) — clients that want more call
+   *     `.limit(N)` explicitly (or `.clearLimit()` to jump straight to
+   *     the ceiling).
    *  5. Every client-provided limit clamps at the ceiling
    *     (`maxClientQueryLimit`, default 10,000). The scope stays the
    *     row-visibility boundary; the ceiling bounds how many rows one
@@ -1088,6 +1089,38 @@ export class BackendAdapter implements ModelAdapter {
       this.services.maxClientQueryLimit ??
       BackendAdapter.DEFAULT_MAX_CLIENT_LIMIT
     );
+  }
+
+  private _defaultClientLimit(modelClass: ModelConstructor): number {
+    return Math.min(
+      modelClass.clientDefaultLimit ?? BackendAdapter.DEFAULT_LIMIT,
+      this._maxClientLimit,
+    );
+  }
+
+  /**
+   * The row cap a client's list runs under without having chosen it: the
+   * default when it named no size, the ceiling when it asked for everything
+   * or for more. Null when it asked for a size it got, since a page is meant
+   * to be part of the list.
+   */
+  unchosenRowCap(
+    modelClass: ModelConstructor,
+    steps: readonly QueryStep[],
+  ): { rows: number; cap: "default" | "ceiling" } | null {
+    const last = steps
+      .filter((s) => s?.method === "limit" || s?.method === "clearLimit")
+      .at(-1);
+    if (!last) {
+      return { rows: this._defaultClientLimit(modelClass), cap: "default" };
+    }
+    const asked =
+      last.method === "clearLimit"
+        ? Number.POSITIVE_INFINITY
+        : Number.parseInt(last.args?.[0]);
+    return asked >= this._maxClientLimit
+      ? { rows: this._maxClientLimit, cap: "ceiling" }
+      : null;
   }
 
   /**
@@ -1305,7 +1338,7 @@ export class BackendAdapter implements ModelAdapter {
         hasLimit = true;
         args[0] = Math.min(
           Math.max(
-            Number.parseInt(args[0]) || BackendAdapter.DEFAULT_LIMIT,
+            Number.parseInt(args[0]) || this._defaultClientLimit(modelClass),
             1,
           ),
           this._maxClientLimit,
@@ -1326,7 +1359,7 @@ export class BackendAdapter implements ModelAdapter {
 
     // Inject default limit if client didn't send one
     if (!hasLimit) {
-      chain = chain.limit(BackendAdapter.DEFAULT_LIMIT);
+      chain = chain.limit(this._defaultClientLimit(modelClass));
     }
 
     return chain;
